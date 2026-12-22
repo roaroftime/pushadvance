@@ -54,6 +54,7 @@ from .remove_id_ac_d_flags import RemoveIdFlag
 from .remove_redundant_conditional_jump import RemoveRedunCondJump
 from .remove_unused_ndep import RemoveUnusedNdeps
 from .flag_condition_recovery import FlagConditionRecovery
+from .masked_select_to_ite import MaskedSelectToITE
 #from .inlined_strcpy import InlinedStrcpy
 #from .inlined_strcpy_consolidation import InlinedStrcpyConsolidation
 
