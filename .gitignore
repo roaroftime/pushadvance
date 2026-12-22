@@ -69,3 +69,4 @@ __pycache__/
 
 # Exclude the unverified address-fixed result.
 **/last_decomp_result_addrfixed.c
+devwork/
