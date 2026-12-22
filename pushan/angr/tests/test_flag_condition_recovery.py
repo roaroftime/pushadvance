@@ -120,6 +120,32 @@ def test_copy_raw_flag_bit():
     assert "t5" in s and "!=" in s and "rflags" not in s
 
 
+# Themida shape: (rflags_SUBL(v0,5) & 0x40) == 0  ->  !(v0 == 5)  ==  v0 != 5
+def test_flag_zero_compare_themida():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)  # SUBL(v0, 5); ZF at bit 6 = (v0==5)
+    anded = BinaryOp(None, "And", [Convert(None, 64, 32, False, rf), _c(0x40, 32)], False, **TAGS)
+    cond = BinaryOp(None, "CmpEQ", [anded, _c(0, 32)], False, bits=1)
+    s = str(OPT.optimize(cond))
+    assert "!=" in s and "t0" in s and "0x5" in s and "rflags" not in s
+
+
+# (rflags_SUBL(v0,5) & 0x40) != 0  ->  v0 == 5
+def test_flag_nonzero_compare():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)
+    anded = BinaryOp(None, "And", [Convert(None, 64, 32, False, rf), _c(0x40, 32)], False, **TAGS)
+    cond = BinaryOp(None, "CmpNE", [anded, _c(0, 32)], False, bits=1)
+    s = str(OPT.optimize(cond))
+    assert "==" in s and "t0" in s and "0x5" in s and "rflags" not in s
+
+
+# Soundness: a multi-bit mask is not a single-flag test -> no rewrite.
+def test_flag_zero_compare_bails_multibit_mask():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)
+    anded = BinaryOp(None, "And", [Convert(None, 64, 32, False, rf), _c(0xC0, 32)], False, **TAGS)
+    cond = BinaryOp(None, "CmpEQ", [anded, _c(0, 32)], False, bits=1)
+    assert OPT.optimize(cond) is None
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

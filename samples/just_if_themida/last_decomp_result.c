@@ -6,7 +6,7 @@ int VM_1()
     char v0;  // [bp-0x18]
 
     scanf(sub_7ff7544fc000, (unsigned int)&v0);
-    if (((char)[D] amd64g_calculate_rflags_all(0x7<64>, Conv(32->64, Load(addr=stack_base-24, size=4, endness=Iend_LE)), 0x5<64>, 0x0<64>) & 64))
+    if (*((int *)&v0) == 5)
     {
         printf(&g_7ff7544fc008);
     }

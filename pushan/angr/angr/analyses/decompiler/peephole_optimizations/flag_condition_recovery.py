@@ -94,6 +94,12 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
     expr_classes = (BinaryOp,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
+        # Path A: a flag bit compared to zero, e.g. (rflags & 0x40) == 0.
+        r = self._match_flag_zero_compare(expr)
+        if r is not None:
+            return r
+
+        # Path B: a flag bit extracted to a 0/1 value, e.g. (rflags & 0x40) >> 6.
         site = self._match_bit_extraction(expr)
         if site is None:
             return None
@@ -108,6 +114,53 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         if expr.bits == 1:
             return pred
         return Convert(None, 1, expr.bits, False, pred, **expr.tags)
+
+    # ------------------------------------------------------------------
+    # Path A: Cmp[EQ|NE](And(E, 1<<k), 0)  ->  bit-k predicate (negated for EQ)
+    # ------------------------------------------------------------------
+    def _match_flag_zero_compare(self, expr: BinaryOp):
+        if expr.op not in ("CmpEQ", "CmpNE"):
+            return None
+        co = self._as_const_other(expr)
+        if co is None or co[0] != 0:
+            return None
+        other = co[1]
+        # Tolerate a Convert wrapping the And, but only if it does not narrow
+        # away the flag bit we are about to test (a cast to char can drop a
+        # high flag bit such as OF at bit 11).
+        narrow_floor = None
+        while isinstance(other, Convert):
+            narrow_floor = other.to_bits if narrow_floor is None else min(narrow_floor, other.to_bits)
+            other = other.operand
+        if not (isinstance(other, BinaryOp) and other.op == "And"):
+            return None
+        mco = self._as_const_other(other)
+        if mco is None:
+            return None
+        mask = mco[0]
+        if mask == 0 or (mask & (mask - 1)) != 0:
+            return None  # not a single-bit mask
+        bit = mask.bit_length() - 1
+        if narrow_floor is not None and bit >= narrow_floor:
+            return None  # a Convert narrowed away the bit we would test
+        resolved = self._resolve_bit(mco[1], bit, expr.tags)
+        if resolved is None or resolved[0] != "expr":
+            return None
+        pred = resolved[1]
+        # (E & bit) != 0  <=>  bit set  <=>  pred
+        # (E & bit) == 0  <=>  bit clear <=> !pred
+        if expr.op == "CmpNE":
+            return pred
+        return self._negate_pred(pred)
+
+    @staticmethod
+    def _negate_pred(cond: Expression) -> Expression:
+        if isinstance(cond, UnaryOp) and cond.op == "Not":
+            return cond.operand
+        if isinstance(cond, BinaryOp) and cond.op in BinaryOp.COMPARISON_NEGATION:
+            return BinaryOp(cond.idx, BinaryOp.COMPARISON_NEGATION[cond.op],
+                            list(cond.operands), cond.signed, bits=1, **cond.tags)
+        return UnaryOp(None, "Not", cond, **cond.tags)
 
     # ------------------------------------------------------------------
     # Bit-extraction site matching
