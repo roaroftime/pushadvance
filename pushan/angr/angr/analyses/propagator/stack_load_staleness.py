@@ -56,6 +56,13 @@ _CHILD_ATTRS = (
     "ret_expr",
     "fp_ret_expr",
     "ret_exprs",
+    # expressions nested in flag-helper calls, selects and guarded accesses read memory too
+    "dirty_expr",
+    "cond",
+    "iftrue",
+    "iffalse",
+    "guard",
+    "alt",
 )
 
 # Which of the above each ailment class actually declares. Probing an attribute an object
@@ -340,6 +347,232 @@ def _tmp_definition_before(block: Block, tmp_idx: int, before_idx: int) -> Optio
         if isinstance(stmt, Stmt.Assignment) and isinstance(stmt.dst, Expr.Tmp) and stmt.dst.tmp_idx == tmp_idx:
             return idx, stmt
     return None
+
+
+# ---------------------------------------------------------------------------
+# Loads and stores relative to a base that is not (yet) known to be the stack.
+#
+# The checks above only understand addresses that resolve to a stack offset.
+# Early in the pipeline a VM's stack pointer is still an ordinary register, so
+#
+#     t1 = Load(r10 + 0x90) & ...
+#     STORE(r10 + 0x90) = t1
+#     flags = f(t1)
+#
+# has no "stack" load or store in it at all, and t1 would be inlined into the
+# third statement, where Load(r10 + 0x90) now reads what the second statement
+# wrote.  A store to ``base + c`` certainly overwrites a load from ``base + c'``
+# when the constant ranges overlap, whatever ``base`` turns out to be.
+# ---------------------------------------------------------------------------
+BasedRange = Tuple[AliasKey, int, int]  # (base register / tmp, offset, size)
+
+# A base resolver returns the stack offset a base holds (an int), None if it has no reason to think the base
+# is a stack address, or MAYBE_STACK if the base is known to be a stack address but not which one.
+MAYBE_STACK = object()
+
+
+def _based_addr(expr, depth: int = 0) -> Optional[Tuple[AliasKey, int]]:
+    """Decompose ``base``, ``base + c``, ``c + base`` or ``base - c`` (base a register or tmp)."""
+    if expr is None or depth > 8:
+        return None
+    key = _alias_key(expr)
+    if key is not None:
+        return key, 0
+    if isinstance(expr, Expr.BinaryOp) and len(expr.operands) == 2:
+        left, right = expr.operands
+        if expr.op in {"Add", "__add__"}:
+            for base, other in ((left, right), (right, left)):
+                if not isinstance(other, Expr.Const):
+                    continue
+                const = _const_int_value(other)
+                if const is None:
+                    continue
+                inner = _based_addr(base, depth + 1)
+                if inner is not None:
+                    return inner[0], inner[1] + const
+        elif expr.op in {"Sub", "__sub__"} and isinstance(right, Expr.Const):
+            const = _const_int_value(right)
+            if const is not None:
+                inner = _based_addr(left, depth + 1)
+                if inner is not None:
+                    return inner[0], inner[1] - const
+    return None
+
+
+def _collect_based_load_ranges(expr, seen: Optional[Set[int]] = None, max_nodes: int = 4096) -> List[BasedRange]:
+    if seen is None:
+        seen = set()
+    if expr is None:
+        return []
+    expr_id = id(expr)
+    if expr_id in seen or len(seen) > max_nodes:
+        return []
+    seen.add(expr_id)
+
+    ranges: List[BasedRange] = []
+    if isinstance(expr, Expr.Load) and isinstance(expr.size, int):
+        based = _based_addr(expr.addr)
+        if based is not None:
+            ranges.append((based[0], based[1], expr.size))
+    for child in _children(expr):
+        ranges.extend(_collect_based_load_ranges(child, seen=seen, max_nodes=max_nodes))
+    return ranges
+
+
+def _stmt_based_store_range(stmt: Stmt.Statement) -> Optional[BasedRange]:
+    if not isinstance(stmt, Stmt.Store) or not isinstance(stmt.size, int):
+        return None
+    based = _based_addr(stmt.addr)
+    if based is None:
+        return None
+    return based[0], based[1], stmt.size
+
+
+def _based_load_sources(
+    block: Block,
+    expr,
+    stmt_idx: int,
+    visited: Optional[Set[Tuple[int, int]]] = None,
+    depth: int = 0,
+    max_depth: int = 64,
+) -> List[Tuple[BasedRange, int]]:
+    """Base-relative loads ``expr`` (evaluated at ``stmt_idx``) depends on, directly or through the tmps it uses,
+    each with the index of the statement that performed the load."""
+    if visited is None:
+        visited = set()
+    if max_depth >= 0 and depth > max_depth:
+        return []
+
+    sources = [(based_range, stmt_idx) for based_range in _collect_based_load_ranges(expr)]
+    for tmp_idx in _collect_tmp_ids(expr):
+        definition = _tmp_definition_before(block, tmp_idx, stmt_idx)
+        if definition is None:
+            continue
+        def_idx, def_stmt = definition
+        visit_key = tmp_idx, def_idx
+        if visit_key in visited:
+            continue
+        visited.add(visit_key)
+        sources.extend(
+            _based_load_sources(block, def_stmt.src, def_idx, visited=visited, depth=depth + 1, max_depth=max_depth)
+        )
+    return sources
+
+
+def _base_assigned_between(block: Block, key: AliasKey, start_idx: int, end_idx: int) -> bool:
+    for idx in range(max(start_idx, 0), min(end_idx, len(block.statements))):
+        stmt = block.statements[idx]
+        if not isinstance(stmt, Stmt.Assignment):
+            continue
+        dst_key = _alias_key(stmt.dst)
+        if dst_key is None:
+            continue
+        if dst_key == key:
+            return True
+        if dst_key[0] == "reg" and key[0] == "reg":
+            # a write to an overlapping (sub-)register changes the base as well
+            if dst_key[1] < key[1] + key[2] and key[1] < dst_key[1] + dst_key[2]:
+                return True
+    return False
+
+
+def _based_store_between(block: Block, target: BasedRange, start_idx: int, end_idx: int, resolve_base=None) -> bool:
+    """Is there a store that overwrites the ``base + c`` range strictly between the two statements?
+
+    A store through the same base is compared directly.  If ``base`` is reassigned in between, such a store may in
+    fact not overlap; treating it as overlapping only keeps a temporary alive that could have been inlined.
+
+    ``resolve_base(key)`` tells where the base points (see MAYBE_STACK).  The pipeline rewrites addresses
+    piecemeal, so a block can read through ``r10 + 0x90`` in one statement and store to
+    ``stack_base-464 + 0x90`` in the next.  With a resolver, stores to resolved stack addresses are compared as
+    well: precisely if the base's stack offset is known and unchanged over the interval, and as "may overwrite"
+    if the base is a stack address the resolver cannot pin down.  Bases the resolver knows nothing about keep
+    the existing behaviour (a pointer is assumed not to alias the stack)."""
+    key, offset, size = target
+    start = max(start_idx + 1, 0)
+    end = min(end_idx, len(block.statements))
+    base_stack_offset = None
+    base_resolved = False
+    for idx in range(start, end):
+        stmt = block.statements[idx]
+        store_range = _stmt_based_store_range(stmt)
+        if store_range is not None:
+            if store_range[0] == key and offset < store_range[1] + store_range[2] and store_range[1] < offset + size:
+                return True
+            continue
+        if resolve_base is None:
+            continue
+        stack_store = _stmt_stack_store_range(stmt)
+        if stack_store is None:
+            continue
+        if not base_resolved:
+            base_resolved = True
+            base_stack_offset = resolve_base(key)
+            if base_stack_offset is not None and _base_assigned_between(block, key, start_idx, end_idx):
+                base_stack_offset = MAYBE_STACK  # a stack address, but it moved inside the interval
+        if base_stack_offset is None:
+            continue
+        if base_stack_offset is MAYBE_STACK:
+            return True
+        if _ranges_overlap((base_stack_offset + offset, size), stack_store):
+            return True
+    return False
+
+
+def _based_store_over_stack_load_between(
+    block: Block,
+    target_range: StackRange,
+    start_idx: int,
+    end_idx: int,
+    aliases_by_stmt: List[Aliases],
+    resolve_base,
+) -> bool:
+    """The mirror case: the load is at a resolved stack offset and a store in between goes through a register
+    that the resolver knows to be a stack address.  Stores through other bases are left to the existing
+    (permissive) treatment of pointer stores."""
+    start = max(start_idx + 1, 0)
+    end = min(end_idx, len(block.statements))
+    for idx in range(start, end):
+        stmt = block.statements[idx]
+        if not isinstance(stmt, Stmt.Store):
+            continue
+        aliases = aliases_by_stmt[idx] if idx < len(aliases_by_stmt) else {}
+        if _stmt_stack_store_range(stmt, aliases=aliases) is not None:
+            continue  # already compared by _stack_store_between
+        based = _stmt_based_store_range(stmt)
+        if based is None:
+            continue
+        key, offset, size = based
+        base_stack_offset = resolve_base(key)
+        if base_stack_offset is None:
+            continue
+        if base_stack_offset is MAYBE_STACK or _base_assigned_between(block, key, idx, end_idx):
+            return True
+        if _ranges_overlap((base_stack_offset + offset, size), target_range):
+            return True
+    return False
+
+
+def base_assigned_in_block(block: Block, key: AliasKey) -> bool:
+    return _base_assigned_between(block, key, 0, len(block.statements))
+
+
+def has_stale_based_load_source(block: Optional[Block], expr, def_stmt_idx: int, current_stmt_idx: int,
+                                max_depth: int = 64, resolve_base=None) -> bool:
+    """Return True if ``expr``, defined at ``def_stmt_idx``, reads memory through a register/tmp-relative address
+    that a later statement before ``current_stmt_idx`` overwrites -- through the same base, or through a resolved
+    stack address when ``resolve_base`` can tell where the base points."""
+    if not isinstance(block, Block) or current_stmt_idx <= def_stmt_idx:
+        return False
+    seen_sources = set()
+    for based_range, source_idx in _based_load_sources(block, expr, def_stmt_idx, max_depth=max_depth):
+        key = based_range, source_idx
+        if key in seen_sources:
+            continue
+        seen_sources.add(key)
+        if _based_store_between(block, based_range, source_idx, current_stmt_idx, resolve_base=resolve_base):
+            return True
+    return False
 
 
 def _stack_load_sources(
@@ -659,6 +892,7 @@ def has_stale_stack_load_source(
     max_expr_depth: int = -1,
     max_expr_nodes: int = -1,
     aliases_by_stmt: Optional[List[Aliases]] = None,
+    resolve_base=None,
 ) -> bool:
     """
     Return True if propagating expr to current_loc would turn a saved stack load into a fresh load after the
@@ -694,5 +928,14 @@ def has_stale_stack_load_source(
             return True
         if _transitive_stack_copy_is_stale(block, load_range, source_idx, current_stmt_idx, aliases_by_stmt):
             return True
+        if resolve_base is not None and _based_store_over_stack_load_between(
+            block, load_range, source_idx, current_stmt_idx, aliases_by_stmt, resolve_base
+        ):
+            return True
+
+    if has_stale_based_load_source(
+        block, expr, def_stmt_idx, current_stmt_idx, max_depth=max_depth, resolve_base=resolve_base
+    ):
+        return True
 
     return budget_exhausted[0]

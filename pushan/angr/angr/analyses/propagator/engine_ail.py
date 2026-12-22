@@ -1,6 +1,7 @@
 # pylint:disable=arguments-differ,arguments-renamed,isinstance-second-argument-not-valid-type
 from typing import Optional, Union, Tuple, TYPE_CHECKING
 import logging
+import weakref
 
 import ipdb
 
@@ -23,7 +24,12 @@ from .stack_load_staleness import (
     block_stack_aliases_by_stmt,
     has_stale_stack_load_source,
     stack_aliases_from_state,
+    MAYBE_STACK,
+    base_assigned_in_block,
 )
+
+# project -> {(block addr, block idx, base key): stack offsets the base was seen to hold}
+_KNOWN_STACK_BASES = weakref.WeakKeyDictionary()
 
 if TYPE_CHECKING:
     from .propagator import PropagatorAILState
@@ -1629,9 +1635,49 @@ class SimEnginePropagatorAIL(
                 max_expr_depth=stale_stack_max_expr_depth,
                 max_expr_nodes=stale_stack_max_expr_nodes,
                 aliases_by_stmt=aliases_by_stmt,
+                resolve_base=self._stack_offset_of_base,
             ):
                 walker.out_dated = True
         return walker.out_dated, walker.has_avoid
+
+    def _stack_offset_of_base(self, key):
+        """Where a base register points, for the staleness check (an int stack offset, None, or MAYBE_STACK).
+
+        The function-level propagator usually knows that, say, r10 holds stack_base-464.  The block-level one
+        starts from an empty state and does not, although it runs on blocks whose addresses the function-level
+        pass has already partly rewritten to stack offsets.  So every offset this engine resolves is remembered
+        per block, and reused when the state at hand has no value for the register."""
+        if not key or key[0] != "reg":
+            return None
+        offset = None
+        try:
+            reg = Expr.Register(None, None, key[1], key[2] * self.arch.byte_width)
+            value = self.state.load_register(reg)
+            one_expr = value.one_expr if value is not None else None
+            if isinstance(one_expr, Expr.StackBaseOffset) and isinstance(one_expr.offset, int):
+                offset = one_expr.offset
+        except Exception:  # pylint:disable=broad-except
+            offset = None
+
+        block = self.block
+        known = None
+        project = getattr(self, "project", None)
+        if project is not None and block is not None:
+            try:
+                per_project = _KNOWN_STACK_BASES.setdefault(project, {})
+            except TypeError:
+                per_project = None
+            if per_project is not None:
+                known = per_project.setdefault((block.addr, getattr(block, "idx", None), key), set())
+        if offset is not None:
+            if known is not None:
+                known.add(offset)
+            return offset
+        if not known:
+            return None
+        if len(known) == 1 and not base_assigned_in_block(block, key):
+            return next(iter(known))
+        return MAYBE_STACK
 
     def should_force_replace(self, stmt: Stmt.Statement, new_expr: Expr.Expression) -> bool:
         """
