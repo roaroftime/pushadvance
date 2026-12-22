@@ -10,14 +10,14 @@
 #   tools/dev.sh py <file.py> [args...]    run a python file (path relative to the repo)
 #
 # Environment: PUSHAN_IMAGE (default pushan-artifact:latest),
-#              PUSHAN_DEV_DIRS (space-separated dirs under pushan/angr/angr to mount).
+#              PUSHAN_DEV_DIRS (space-separated dirs/files under pushan/angr/angr to mount).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${PUSHAN_IMAGE:-pushan-artifact:latest}"
 SRC="$REPO/pushan/angr/angr"
 DST=/opt/pushan/lib/python3.12/site-packages/angr
-DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator}"
+DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py}"
 PY=/opt/pushan/bin/python
 
 MOUNTS=(-v "$REPO:/work")
@@ -26,7 +26,7 @@ for d in $DIRS; do
 done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const
-       test_block_eval test_stale_based_loads"
+       test_block_eval test_stale_based_loads test_graph_order"
 
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
