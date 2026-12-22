@@ -93,7 +93,8 @@ _COND_HELPERS = {
     "amd64g_calculate_condition": "amd64",
     "x86g_calculate_condition": "x86",
 }
-_CC_FAMILY_ORDER = ("ADD", "SUB", "ADC", "SBB", "LOGIC", "INC", "DEC")
+# In cc_op order.  UMUL / SMUL follow ROR but are not modelled.
+_CC_FAMILY_ORDER = ("ADD", "SUB", "ADC", "SBB", "LOGIC", "INC", "DEC", "SHL", "SHR", "ROL", "ROR")
 _WIDTHS = {0: 8, 1: 16, 2: 32, 3: 64}
 
 
@@ -158,6 +159,25 @@ def concrete_flags(family: str, width: int, dep1: int, dep2: int, ndep: int) -> 
         arg_l, arg_r = (res + 1) & mask, 1
         cf = bool(old_c)
         of = res == sign - 1
+    elif family in ("SHL", "SHR"):
+        # dep1 is the result, dep2 the value shifted by one position less
+        res, arg_l, arg_r = d1, 0, d1  # AF clear
+        cf = bool(d2 & sign) if family == "SHL" else bool(d2 & 1)
+        of = (d1 ^ d2) & sign
+    elif family in ("ROL", "ROR"):
+        # only C and O are recomputed; the other flags are carried in ndep
+        if family == "ROL":
+            cf = bool(d1 & 1)
+            of = bool(d1 & sign) != bool(d1 & 1)
+        else:
+            cf = bool(d1 & sign)
+            of = bool(d1 & sign) != bool(d1 & (sign >> 1))
+        out = ndep & ((1 << PF_BIT) | (1 << AF_BIT) | (1 << ZF_BIT) | (1 << SF_BIT))
+        if cf:
+            out |= 1 << CF_BIT
+        if of:
+            out |= 1 << OF_BIT
+        return out
     else:
         raise ValueError(family)
     out = 0
@@ -1073,20 +1093,23 @@ class BlockEvaluator:
         carry = nd_bits[0] if nd_bits else None
 
         # 1. operands that depend on only a few atoms: evaluate the helper itself
-        if family in ("ADD", "SUB"):
+        nd_low = _fit(nd_bits, 8)  # the rotates carry P, A, Z and S over in ndep
+        if family in ("ADD", "SUB", "SHL", "SHR"):
             words = [w1, w2]
         elif family == "LOGIC":
             words = [w1]
         elif family in ("INC", "DEC"):
             words = [w1, [carry]]
+        elif family in ("ROL", "ROR"):
+            words = [w1, nd_low]
         else:
             words = [w1, w2, [carry]]
         if self._evaluable(words):
-            if family in ("ADD", "SUB"):
+            if family in ("ADD", "SUB", "SHL", "SHR"):
                 fn = lambda a, b: concrete_flags(family, width, a, b, 0)  # noqa: E731
             elif family == "LOGIC":
                 fn = lambda a: concrete_flags(family, width, a, 0, 0)  # noqa: E731
-            elif family in ("INC", "DEC"):
+            elif family in ("INC", "DEC", "ROL", "ROR"):
                 fn = lambda a, c: concrete_flags(family, width, a, 0, c)  # noqa: E731
             else:
                 fn = lambda a, b, c: concrete_flags(family, width, a, b, c)  # noqa: E731
@@ -1135,6 +1158,23 @@ class BlockEvaluator:
                 edge = (1 << (width - 1)) - (0 if family == "INC" else 1)
                 edge_sym = Sym(Const(None, None, edge, width, **a.expr.tags), _NO_LEAVES, 1)
                 out[OF_BIT] = self._atom(K_EQ, a, edge_sym, width, True)
+        elif family in ("SHL", "SHR"):
+            # dep1 is the result; dep2 the value shifted by one position less
+            out[AF_BIT] = ZERO
+            out[ZF_BIT] = self._eq_zero(a, width)
+            sf = self._is_neg(a, width)
+            out[SF_BIT] = sf
+            out[CF_BIT] = w2[width - 1] if family == "SHL" else w2[0]
+            out[OF_BIT] = b_xor(sf, w2[width - 1])
+        elif family in ("ROL", "ROR"):
+            if family == "ROL":
+                out[CF_BIT] = w1[0]
+                out[OF_BIT] = b_xor(w1[width - 1], w1[0])
+            else:
+                out[CF_BIT] = w1[width - 1]
+                out[OF_BIT] = b_xor(w1[width - 1], w1[width - 2])
+            for k in (PF_BIT, AF_BIT, ZF_BIT, SF_BIT):
+                out[k] = nd_low[k]
         return out
 
     def _strip_not(self, s: Optional[Sym]) -> Optional[Sym]:

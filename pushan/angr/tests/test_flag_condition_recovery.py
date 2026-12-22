@@ -213,8 +213,9 @@ def test_x86_helper_uses_x86_ccop_numbering():
     x86, amd64 = "x86g_calculate_eflags_all", "amd64g_calculate_rflags_all"
     assert _decode_cc_op(6, x86) == ("SUB", 32) and _decode_cc_op(6, amd64) == ("SUB", 16)
     assert _decode_cc_op(15, x86) == ("LOGIC", 32) and _decode_cc_op(15, amd64) == ("SBB", 32)
-    assert _decode_cc_op(21, x86) == ("DEC", 32) and _decode_cc_op(22, x86) is None
-    assert _decode_cc_op(28, amd64) == ("DEC", 64) and _decode_cc_op(29, amd64) is None
+    assert _decode_cc_op(21, x86) == ("DEC", 32) and _decode_cc_op(22, x86) == ("SHL", 8)
+    assert _decode_cc_op(28, amd64) == ("DEC", 64) and _decode_cc_op(29, amd64) == ("SHL", 8)
+    assert _decode_cc_op(34, x86) is None and _decode_cc_op(45, amd64) is None and _decode_cc_op(7, "other") is None
     assert _decode_cc_op(0, x86) == ("COPY", 32)
     # x86 SUBL is cc_op 6: ZF -> a == b over the full 32 bits (not a 16-bit compare)
     a, b = Tmp(None, None, 0, 32), Tmp(None, None, 1, 32)

@@ -112,8 +112,10 @@ def test_boolfn_algebra():
 def test_decode_cc_op_per_guest():
     assert decode_cc_op(7, "amd64") == ("SUB", 32) and decode_cc_op(6, "x86") == ("SUB", 32)
     assert decode_cc_op(6, "amd64") == ("SUB", 16) and decode_cc_op(15, "x86") == ("LOGIC", 32)
-    assert decode_cc_op(0x14, "amd64") == ("LOGIC", 64) and decode_cc_op(29, "amd64") is None
-    assert decode_cc_op(22, "x86") is None and decode_cc_op(-1, "amd64") is None
+    assert decode_cc_op(0x14, "amd64") == ("LOGIC", 64) and decode_cc_op(29, "amd64") == ("SHL", 8)
+    assert decode_cc_op(22, "x86") == ("SHL", 8) and decode_cc_op(-1, "amd64") is None
+    assert decode_cc_op(44, "amd64") == ("ROR", 64) and decode_cc_op(33, "x86") == ("ROR", 32)
+    assert decode_cc_op(45, "amd64") is None and decode_cc_op(34, "x86") is None      # multiplies: not modelled
 
 
 def test_concrete_flags_match_angr_reference():
@@ -124,7 +126,7 @@ def test_concrete_flags_match_angr_reference():
     interesting = [0, 1, 2, 5, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
                    0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF]
     checked = 0
-    for guest, platform, nbits, top in (("amd64", "AMD64", 64, 28), ("x86", "X86", 32, 21)):
+    for guest, platform, nbits, top in (("amd64", "AMD64", 64, 44), ("x86", "X86", 32, 33)):
         for cc_op in range(0, top + 1):
             family, width = decode_cc_op(cc_op, guest)
             for _ in range(60):
@@ -219,6 +221,28 @@ def test_direct_flag_bits():
     # bits the helper never sets are zero; parity is not modelled
     assert recover([], _nz(_bit(sub, 21))).value == 0
     assert recover([], _nz(_bit(sub, 2))) is None
+
+
+def test_shift_and_rotate_flags():
+    # if (x >> 3) / if ((int)(x << 1) < 0): flags of a shift are flags of its result
+    x = I32
+    res = binop("Shr", x, c(3, 8))
+    last = binop("Shr", x, c(2, 8))
+    f = rflags(35, conv(res, 64), conv(last, 64))                  # amd64 SHRL
+    out = recover([], _nz(_bit(f, 6)))
+    assert out is not None and out.op == "CmpEQ" and ">>" in str(out) and "rflags" not in str(out)
+    out = recover([], _nz(_bit(f, 7)))
+    assert out is not None and out.op == "CmpLT" and out.signed
+    assert recover([], _nz(_bit(f, 4))).value == 0                  # AF is cleared
+    # the carry of a rotate is a bit of its result: unknown here, but constant operands evaluate
+    k = rflags(39, c(0x80000001), c(0), c(0x40))                   # amd64 ROLL of a constant, ZF carried in ndep
+    assert recover([], _nz(_bit(k, 0))).value == 1 and recover([], _nz(_bit(k, 6))).value == 1
+    assert recover([], _nz(_bit(k, 11))).value == 0                 # sign == carry -> OF clear
+    # the x86 numbering of the same thing
+    f86 = DirtyExpression(None, VEXCCallExpression(None, "x86g_calculate_eflags_all",
+                                                   [c(27, 32), res, last, c(0, 32)], bits=32), bits=32)   # x86 SHRL
+    out = recover([], binop("CmpNE", binop("And", binop("Shr", f86, c(6, 8)), c(1, 32)), c(0, 32), bits=1))
+    assert out is not None and out.op == "CmpEQ" and "rflags" not in str(out)
 
 
 def test_condition_helper():
@@ -816,7 +840,8 @@ class Gen:
         return conv(self.flags(depth - 1), 32)
 
     def flags(self, depth):
-        op = self.rnd.choice([ADDL, SUBL, SUBL, SUBL, LOGICL, LOGICL, LOGICQ, SUBQ, 0, 23, 27, 11, 15, 5, 17])
+        op = self.rnd.choice([ADDL, SUBL, SUBL, SUBL, LOGICL, LOGICL, LOGICQ, SUBQ, 0, 23, 27, 11, 15, 5, 17,
+                              31, 35, 39, 43, 32, 36, 40, 44, 29, 33])
         d1 = self.expr(64, depth)
         if self.rnd.random() < 0.3 and op == ADDL:
             d1 = conv(bnot(self.expr(32, depth)), 64)
