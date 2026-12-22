@@ -10,11 +10,16 @@ a change to a decompiler pass can be tried on real samples quickly.
 
     replay_decompile.py <sample-dir> [-o out.c] [--pickle graph.pickle] [--binary NAME]
 
-The binary is taken from the ``angr.Project("./...")`` line of the sample's
-``script.py`` unless ``--binary`` is given.  Run it with the image's pushan
-interpreter (see tools/dev.sh, which also mounts the edited sources).
+The binary and its ``main_opts`` (e.g. a base address) are taken from the
+``angr.Project("./...")`` line of the sample's ``script.py`` unless ``--binary``
+is given.  The script's hooks are not installed, so the prototype of a hooked
+library call can differ from a full run (the Themida samples show ``scanf``
+with one argument instead of two); the recovered structure and conditions are
+the same.  Run it with the image's pushan interpreter (see tools/dev.sh, which
+also mounts the edited sources).
 """
 import argparse
+import ast
 import logging
 import os
 import pickle
@@ -23,12 +28,23 @@ import sys
 import time
 
 
-def _binary_from_script(sample_dir: str) -> str:
+def _project_args_from_script(sample_dir: str):
+    """What the sample's script.py passes to its first angr.Project("./...") call and which default
+    calling convention it sets: (binary name, main_opts, calling convention name or None)."""
     with open(os.path.join(sample_dir, "script.py"), "r", encoding="utf-8") as fp:
-        m = re.search(r'angr\.Project\(\s*"\./([^"]+)"', fp.read())
+        text = fp.read()
+    m = re.search(r'angr\.Project\(\s*"\./([^"]+)"(.*)', text)
     if m is None:
-        raise SystemExit("cannot find angr.Project(\"./...\") in script.py; pass --binary")
-    return m.group(1)
+        raise SystemExit('cannot find angr.Project("./...") in script.py; pass --binary')
+    main_opts = {}
+    mo = re.search(r"main_opts\s*=\s*(\{[^}]*\})", m.group(2))
+    if mo is not None:
+        try:
+            main_opts = ast.literal_eval(mo.group(1))
+        except (ValueError, SyntaxError):
+            main_opts = {}
+    cc = re.search(r"^proj\.factory\._default_cc\s*=\s*angr\.calling_conventions\.(\w+)", text, re.MULTILINE)
+    return m.group(1), main_opts, cc.group(1) if cc else None
 
 
 def main() -> int:
@@ -50,11 +66,15 @@ def main() -> int:
     dump = os.path.join(sample_dir, "decompiled_dump.json.gz")
     if not os.path.exists(dump):
         raise SystemExit(f"{dump} not found: run the sample's script.py once to produce it")
-    binary = args.binary or _binary_from_script(sample_dir)
+    binary, main_opts, cc_name = _project_args_from_script(sample_dir)
+    if args.binary:
+        binary = args.binary
 
     os.chdir(sample_dir)  # the samples refer to their files relatively
-    proj = angr.Project(os.path.join(sample_dir, binary), auto_load_libs=False)
-    proj.factory._default_cc = angr.calling_conventions.SimCCMicrosoftAMD64  # as the sample scripts do
+    proj = angr.Project(os.path.join(sample_dir, binary), auto_load_libs=False, main_opts=main_opts)
+    cc = getattr(angr.calling_conventions, cc_name, None) if cc_name else None
+    if cc is not None:
+        proj.factory._default_cc = cc  # as the sample script does
 
     t0 = time.time()
     func, kwargs = load_decompilation_input(proj, dump)
