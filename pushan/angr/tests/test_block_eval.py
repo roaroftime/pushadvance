@@ -27,7 +27,10 @@ from angr.analyses.decompiler.peephole_optimizations import _block_eval as be
 from angr.analyses.decompiler.peephole_optimizations._block_eval import (
     BlockEvaluator, concrete_flags, decode_cc_op, ZERO, ONE, b_and, b_or, b_xor, b_not,
 )
+from angr.analyses.decompiler.peephole_optimizations import vm_condition_evaluation
 from angr.analyses.decompiler.peephole_optimizations.vm_condition_evaluation import VMConditionEvaluation
+
+vm_condition_evaluation.RAISE_ERRORS = True   # a crash in the pass must fail the test, not be logged
 
 TAGS = {"ins_addr": 0x1000}
 PASS = VMConditionEvaluation(None, None)

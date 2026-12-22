@@ -37,6 +37,7 @@ label, or an unguarded store to a constant stack offset; nothing in between
 overwrites the slot or any input of the forwarded value; and any call, dirty
 statement or store through an unknown pointer aborts the search.
 """
+import logging
 from typing import List, Optional, Set, Tuple, Union
 
 from ailment.expression import (
@@ -58,6 +59,11 @@ from ailment.statement import Assignment, Store, Label
 
 from .base import PeepholeOptimizationExprBase
 from ._block_eval import decode_cc_op, _FLAG_HELPERS
+
+l = logging.getLogger(name=__name__)
+
+# Set by the tests, so that a bug surfaces instead of being logged and swallowed.
+RAISE_ERRORS = False
 
 
 # Flag bit positions in the x86/amd64 (r/e)flags word -- identical layouts.
@@ -120,6 +126,12 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         self._fwd_depth = 0
         try:
             return self._optimize(expr)
+        except Exception:  # pylint:disable=broad-except
+            if RAISE_ERRORS:
+                raise
+            # an optional readability pass must never take a multi-hour run down with it
+            l.warning("FlagConditionRecovery failed on an expression; leaving it as it is.", exc_info=True)
+            return None
         finally:
             self._ctx = None
 

@@ -11,6 +11,7 @@ The rewrite is only made when it is an improvement: the new condition must be
 smaller, or (same size) it must be expressed through flag-derived comparisons
 where the old one read VM scratch state defined earlier in the block.
 """
+import logging
 from typing import Optional
 
 from ailment.expression import Const, Expression
@@ -18,6 +19,11 @@ from ailment.statement import ConditionalJump
 
 from .base import PeepholeOptimizationStmtBase
 from ._block_eval import BlockEvaluator
+
+l = logging.getLogger(name=__name__)
+
+# Set by the tests, so that a bug surfaces instead of being logged and swallowed.
+RAISE_ERRORS = False
 
 
 def _node_count(expr, limit: int = 100000) -> int:
@@ -76,6 +82,17 @@ class VMConditionEvaluation(PeepholeOptimizationStmtBase):
             return False
 
     def optimize(self, stmt: ConditionalJump, stmt_idx: int = None, block=None, **kwargs):
+        try:
+            return self._optimize(stmt, stmt_idx, block)
+        except Exception:  # pylint:disable=broad-except
+            if RAISE_ERRORS:
+                raise
+            # an optional readability pass must never take a multi-hour run down with it
+            l.warning("VMConditionEvaluation failed on the block at %#x; leaving the condition as it is.",
+                      getattr(block, "addr", 0), exc_info=True)
+            return None
+
+    def _optimize(self, stmt: ConditionalJump, stmt_idx, block):
         if block is None or stmt_idx is None:
             return None
         cond = stmt.condition

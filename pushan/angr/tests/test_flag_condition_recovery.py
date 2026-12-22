@@ -17,9 +17,12 @@ from ailment.expression import (
     Load, Register, StackBaseOffset,
 )
 from ailment.statement import Assignment, Store, Call
+from angr.analyses.decompiler.peephole_optimizations import flag_condition_recovery
 from angr.analyses.decompiler.peephole_optimizations.flag_condition_recovery import (
     FlagConditionRecovery,
 )
+
+flag_condition_recovery.RAISE_ERRORS = True   # a crash in the pass must fail the test, not be logged
 
 OPT = FlagConditionRecovery(None, None)
 TAGS = {"ins_addr": 0x1000, "vex_block_addr": 0x1000, "vex_stmt_idx": 0}
