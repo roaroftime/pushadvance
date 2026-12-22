@@ -94,6 +94,12 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
     expr_classes = (BinaryOp,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
+        # Path C: signed comparison via the SF/OF flag pair, e.g.
+        #   (rflags_SUB(a,b) & 0x80)>>7  ==  (rflags_SUB(a,b) & 0x800)>>11
+        r = self._match_signed_compare(expr)
+        if r is not None:
+            return r
+
         # Path A: a flag bit compared to zero, e.g. (rflags & 0x40) == 0.
         r = self._match_flag_zero_compare(expr)
         if r is not None:
@@ -152,6 +158,63 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         if expr.op == "CmpNE":
             return pred
         return self._negate_pred(pred)
+
+    # ------------------------------------------------------------------
+    # Path C: SF/OF flag pair -> signed comparison
+    #   SF != OF  <=>  a <s b        SF == OF  <=>  a >=s b
+    # (also with ZF for <= / >, handled below)
+    # ------------------------------------------------------------------
+    def _match_signed_compare(self, expr: BinaryOp):
+        if expr.op not in ("CmpEQ", "CmpNE"):
+            return None
+        fl = self._extract_single_flag_bit(expr.operands[0])
+        fr = self._extract_single_flag_bit(expr.operands[1])
+        if fl is None or fr is None:
+            return None
+        ccall_l, kl = fl
+        ccall_r, kr = fr
+        if not ccall_l.likes(ccall_r):
+            return None
+        if {kl, kr} != {SF_BIT, OF_BIT}:
+            return None
+        cc_op = ccall_l.operands[0]
+        if not isinstance(cc_op, Const):
+            return None
+        decoded = _decode_cc_op(cc_op.value)
+        if decoded is None or decoded[0] != "SUB":
+            return None
+        width = decoded[1]
+        a = self._trunc(ccall_l.operands[1], width, expr.tags)
+        b = self._trunc(ccall_l.operands[2], width, expr.tags)
+        # SF != OF  <=>  a <s b ;  SF == OF  <=>  a >=s b
+        op = "CmpLT" if expr.op == "CmpNE" else "CmpGE"
+        return BinaryOp(None, op, [a, b], True, bits=1, **expr.tags)
+
+    @staticmethod
+    def _peel_converts(e: Expression) -> Expression:
+        while isinstance(e, Convert):
+            e = e.operand
+        return e
+
+    def _extract_single_flag_bit(self, expr: Expression):
+        """If expr computes exactly bit k of an rflags/eflags helper call as a
+        0/1 value (via mask-and-shift, through any Converts), return
+        (ccall, k); else None."""
+        e = self._peel_converts(expr)
+        if not (isinstance(e, BinaryOp) and e.op == "Shr" and isinstance(e.operands[1], Const)):
+            return None
+        k = e.operands[1].value
+        inner = self._peel_converts(e.operands[0])
+        if not (isinstance(inner, BinaryOp) and inner.op == "And"):
+            return None
+        co = self._as_const_other(inner)
+        if co is None or co[0] != (1 << k):
+            return None  # mask must isolate exactly the bit shifted to position 0
+        base = self._peel_converts(co[1])
+        if isinstance(base, DirtyExpression) and isinstance(base.dirty_expr, VEXCCallExpression) \
+                and base.dirty_expr.cee_name in _RFLAGS_HELPERS and len(base.dirty_expr.operands) >= 3:
+            return base.dirty_expr, k
+        return None
 
     @staticmethod
     def _negate_pred(cond: Expression) -> Expression:

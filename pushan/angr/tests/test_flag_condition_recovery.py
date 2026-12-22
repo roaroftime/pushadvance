@@ -146,6 +146,53 @@ def test_flag_zero_compare_bails_multibit_mask():
     assert OPT.optimize(cond) is None
 
 
+# --- Path C: signed comparison via the SF/OF flag pair (loop_themida shape) ---
+def _flagbit(ccall, k):
+    """Conv(64->32, Shr(Conv(32->64, And(Conv(64->32, ccall), 1<<k)), k)) -- the
+    exact mask-and-shift the Themida loop uses to isolate flag bit k."""
+    inner = BinaryOp(None, "And", [Convert(None, 64, 32, False, ccall), _c(1 << k, 32)], False, **TAGS)
+    shr = BinaryOp(None, "Shr", [Convert(None, 32, 64, False, inner), Const(None, None, k, 8)], False, **TAGS)
+    return Convert(None, 64, 32, False, shr)
+
+
+def test_signed_ge_from_sf_eq_of():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)  # SUBL(v0, 5)
+    cond = BinaryOp(None, "CmpEQ", [_flagbit(rf, 7), _flagbit(rf, 11)], False, bits=1)  # SF == OF
+    out = OPT.optimize(cond)
+    assert isinstance(out, BinaryOp) and out.op == "CmpGE" and out.signed
+    s = str(out)
+    assert "t0" in s and "0x5" in s and "rflags" not in s
+
+
+def test_signed_lt_from_sf_ne_of():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)
+    cond = BinaryOp(None, "CmpNE", [_flagbit(rf, 7), _flagbit(rf, 11)], False, bits=1)  # SF != OF
+    out = OPT.optimize(cond)
+    assert isinstance(out, BinaryOp) and out.op == "CmpLT" and out.signed
+
+
+def test_signed_compare_operand_order():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)
+    cond = BinaryOp(None, "CmpEQ", [_flagbit(rf, 11), _flagbit(rf, 7)], False, bits=1)  # OF == SF
+    out = OPT.optimize(cond)
+    assert isinstance(out, BinaryOp) and out.op == "CmpGE" and out.signed
+
+
+# Soundness: SF compared to SF (not the SF/OF pair) must not become a compare.
+def test_signed_compare_bails_same_bit():
+    rf = _rflags(0x7, _conv32to64(INPUT), 5)
+    cond = BinaryOp(None, "CmpEQ", [_flagbit(rf, 7), _flagbit(rf, 7)], False, bits=1)
+    assert OPT.optimize(cond) is None
+
+
+# Soundness: SF/OF from different SUBs must not be merged.
+def test_signed_compare_bails_different_calls():
+    rf1 = _rflags(0x7, _conv32to64(INPUT), 5)
+    rf2 = _rflags(0x7, _conv32to64(INPUT), 6)
+    cond = BinaryOp(None, "CmpEQ", [_flagbit(rf1, 7), _flagbit(rf2, 11)], False, bits=1)
+    assert OPT.optimize(cond) is None
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

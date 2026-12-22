@@ -21,9 +21,11 @@ never introduce a wrong simplification. Binary-free regression tests live in
    `amd64g_calculate_rflags_all` / `x86g_calculate_eflags_all` and rewrites it
    to the comparison it represents (ZF→`a == b`, CF→`a <u b`, SF→sign, over
    LOGIC/SUB/ADD/INC/DEC, and ADC/SBB with zero carry-in; COPY for raw flags).
-   Two extraction shapes:
+   Three shapes:
    - value form: `(E & (1<<k)) >> k`, `(E >> k) & 1`, `E & 1`
    - boolean form: `Cmp[EQ|NE](E & (1<<k), 0)`  (Themida)
+   - signed-compare form: `Cmp[EQ|NE](SF-bit, OF-bit)` of the same `SUB(a,b)`
+     → `a <s b` / `a >=s b` (the `jl`/`jge` flag identity; no OF model needed).
    Bit resolution walks And/Or/Xor/Not/Shl/Shr/Convert down to the helper
    call(s); mask ANDs drop decoy terms whose mask does not cover the target
    bit — exactly the VMProtect trick of pairing the real flag with an opaque
@@ -66,6 +68,7 @@ raw:   if (… ~((*((int*)(-1 + ((64 & ~(-2070 & rflags(LOGICL,v0-5) | 2069 & rf
 | just_if_themida | Themida Fish | `if (v0 == 5)` |
 | just_if_tiger_themida | Themida Tiger | `if (v0 != 5)` |
 | just_if_dolphin_themida | Themida Dolphin | `if (v0 == 5)` |
+| loop_themida | Themida Fish | `for (v0 = 0; v0 < 5; …)`  (signed, from SF/OF) |
 | loop_vmp | VMProtect | unchanged (no regression) |
 
 Each matches the original `if (input == 5) … else …` source. All rewrites are
@@ -81,3 +84,8 @@ than inlining it (inlining would duplicate the helper call ~8x), and
 condition is otherwise the same shape as `just_if_vmp`. Finishing it needs
 store-to-load forwarding of the flag value into the condition before flag
 recovery runs.
+
+The signed-compare path currently handles the pure `SF`/`OF` pair (`<`, `>=`).
+The `<=` / `>` forms additionally OR in `ZF` (`jle` = `ZF | (SF!=OF)`,
+`jg` = `!ZF & (SF==OF)`), and the unsigned `<=` / `>` forms OR `CF` with `ZF`;
+those combined shapes are not recognized yet.
