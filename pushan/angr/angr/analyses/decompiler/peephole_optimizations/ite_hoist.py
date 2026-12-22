@@ -48,8 +48,31 @@ class ITEHoisting(PeepholeOptimizationExprBase):
     def optimize(self, expr: Expression, **kwargs):
         if isinstance(expr, ITE):
             return self._collapse_bool_ite(expr)
+        # Fast reject: hoisting can only do something if the subtree contains an
+        # ITE. Scanning is far cheaper than the allocating recursive hoist, so
+        # this keeps the pass near-free on the (overwhelming) majority of
+        # ITE-free expressions.
+        if not self._contains_ite(expr):
+            return None
         new, changed = self._hoist(expr)
         return new if changed else None
+
+    @staticmethod
+    def _contains_ite(expr: Expression, _depth: int = 0) -> bool:
+        if isinstance(expr, ITE):
+            return True
+        if _depth > 64:
+            # Be conservative on pathologically deep trees: assume it might.
+            return True
+        if isinstance(expr, Load):
+            return ITEHoisting._contains_ite(expr.addr, _depth + 1)
+        operands = getattr(expr, "operands", None)
+        if operands:
+            return any(ITEHoisting._contains_ite(o, _depth + 1) for o in operands)
+        operand = getattr(expr, "operand", None)
+        if operand is not None:
+            return ITEHoisting._contains_ite(operand, _depth + 1)
+        return False
 
     # ------------------------------------------------------------------
     def _hoist(self, expr: Expression) -> Tuple[Expression, bool]:
