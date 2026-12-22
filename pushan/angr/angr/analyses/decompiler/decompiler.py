@@ -195,6 +195,9 @@ class Decompiler(Analysis):
             # the function is empty
             return
 
+        # structuring must not depend on the order in which earlier passes happened to touch the blocks
+        clinic.graph = canonicalize_graph_order(clinic.graph)
+
         # expose a copy of the graph before structuring optimizations happen
         # use this graph if you need a reference of exact mapping of instructions to AIL statements
         self.unmodified_clinic_graph = clinic.copy_graph()
@@ -529,3 +532,35 @@ class Decompiler(Analysis):
 
 
 AnalysesHub.register_default("Decompiler", Decompiler)
+
+
+def canonicalize_graph_order(graph):
+    """
+    Rebuild ``graph`` with a deterministic node and edge order: nodes by address, and each node's successors
+    (hence also each node's predecessors) by address.
+
+    networkx keeps nodes and edges in insertion order, and the passes that run before structuring replace
+    blocks in whatever order they happened to change.  Two pipelines that arrive at exactly the same blocks can
+    therefore hand the structurer differently ordered graphs -- and the structurer is sensitive to it: for a
+    plain diamond it produces ``if (c) A; else B;`` for one successor order and
+    ``if (c) { A; goto L; } B; L:`` for the other.  Fixing the order makes the pseudocode a function of the
+    code alone.
+    """
+    import networkx  # pylint:disable=import-outside-toplevel
+
+    def _key(node):
+        idx = getattr(node, "idx", None)
+        return node.addr, -1 if idx is None else idx
+
+    try:
+        nodes = sorted(graph.nodes(), key=_key)
+    except (AttributeError, TypeError):
+        return graph  # not a graph of AIL blocks; leave it alone
+
+    ordered = networkx.DiGraph()
+    for node in nodes:
+        ordered.add_node(node, **graph.nodes[node])
+    for node in nodes:
+        for succ in sorted(graph.successors(node), key=_key):
+            ordered.add_edge(node, succ, **(graph.get_edge_data(node, succ) or {}))
+    return ordered
