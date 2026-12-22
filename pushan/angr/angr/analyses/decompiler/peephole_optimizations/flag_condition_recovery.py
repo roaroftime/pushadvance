@@ -26,8 +26,18 @@ Bit extraction shapes handled (``k`` = flag bit index):
 the flag helper call(s).  Mask ANDs correctly drop decoy terms whose mask does
 not cover bit ``k`` -- exactly the trick VMProtect uses to pair the real flag
 with an opaque second helper call.
+
+Block-local forwarding.  VMProtect "ultra" keeps the flags word in a VM stack
+slot (or a temporary / register) and re-reads it for every use, so the helper
+call is not syntactically inside the condition.  When resolution reaches such a
+read it looks backwards *within the same block* for the definition that reaches
+it and continues through the stored value.  This is only done when it is
+provably safe: every statement in between is a side-effect-free assignment, a
+label, or an unguarded store to a constant stack offset; nothing in between
+overwrites the slot or any input of the forwarded value; and any call, dirty
+statement or store through an unknown pointer aborts the search.
 """
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Set, Tuple, Union
 
 from ailment.expression import (
     BinaryOp,
@@ -37,9 +47,17 @@ from ailment.expression import (
     DirtyExpression,
     VEXCCallExpression,
     Expression,
+    Load,
+    Register,
+    Tmp,
+    ITE,
+    BasePointerOffset,
+    StackBaseOffset,
 )
+from ailment.statement import Assignment, Store, Label
 
 from .base import PeepholeOptimizationExprBase
+from ._block_eval import decode_cc_op, _FLAG_HELPERS
 
 
 # Flag bit positions in the x86/amd64 (r/e)flags word -- identical layouts.
@@ -49,33 +67,25 @@ AF_BIT = 4
 ZF_BIT = 6
 SF_BIT = 7
 OF_BIT = 11
+# The helpers only ever return the six arithmetic flags; every other bit is 0.
+_HELPER_FLAG_BITS = frozenset((CF_BIT, PF_BIT, AF_BIT, ZF_BIT, SF_BIT, OF_BIT))
+
+# How far back (in statements) block-local forwarding will look for a definition.
+_FORWARD_SCAN_LIMIT = 256
+# Maximum chain of forwarded definitions followed for one bit.
+_FORWARD_DEPTH_LIMIT = 8
 
 _RFLAGS_HELPERS = {"amd64g_calculate_rflags_all", "x86g_calculate_eflags_all"}
 
-# VEX guest condition-code operations we model, keyed by cc_op value.
-# Both x86 and amd64 share the same enum layout; amd64 adds the Q (64-bit)
-# width at offset 3 of each family.  Width is in bits.
-_CC_FAMILIES = {
-    "ADD": 1,
-    "SUB": 5,
-    "ADC": 9,
-    "SBB": 13,
-    "LOGIC": 17,
-    "INC": 21,
-    "DEC": 25,
-}
-_WIDTHS = {0: 8, 1: 16, 2: 32, 3: 64}
-
-
-def _decode_cc_op(value: int) -> Optional[Tuple[str, int]]:
-    """Map a cc_op constant to ``(family, width_in_bits)`` or ``None``."""
-    if value == 0:
-        return ("COPY", 64)
-    for name, base in _CC_FAMILIES.items():
-        off = value - base
-        if 0 <= off <= 3:
-            return (name, _WIDTHS[off])
-    return None
+def _decode_cc_op(value: int, helper: str = "amd64g_calculate_rflags_all") -> Optional[Tuple[str, int]]:
+    """Map a cc_op constant of the given helper to ``(family, width_in_bits)``,
+    or ``None`` if it is not an operation we model.  amd64 and x86 number their
+    cc_ops differently (four vs. three widths per family), so the helper name
+    matters."""
+    guest = _FLAG_HELPERS.get(helper)
+    if guest is None:
+        return None
+    return decode_cc_op(value, guest)
 
 
 # A resolved bit is one of:
@@ -88,12 +98,32 @@ _Resolved = Optional[Tuple[str, Union[int, Expression]]]
 class FlagConditionRecovery(PeepholeOptimizationExprBase):
     """Rewrite extracted (r/e)flags bits into clean comparisons."""
 
-    __slots__ = ()
+    # _ctx is (block, scan_idx, use_idx) while optimize() runs with block
+    # context, else None.  scan_idx: definitions are searched strictly before
+    # this statement.  use_idx: the statement being rewritten; a forwarded value
+    # must be unchanged all the way up to it.
+    __slots__ = ("_ctx", "_fwd_depth")
 
     NAME = "Recover comparisons from x86/amd64 flag helper calls"
     expr_classes = (BinaryOp,)
 
-    def optimize(self, expr: BinaryOp, **kwargs):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ctx = None
+        self._fwd_depth = 0
+
+    def optimize(self, expr: BinaryOp, stmt_idx: Optional[int] = None, block=None, **kwargs):
+        if block is not None and stmt_idx is not None and 0 <= stmt_idx <= len(block.statements):
+            self._ctx = (block, stmt_idx, stmt_idx)
+        else:
+            self._ctx = None
+        self._fwd_depth = 0
+        try:
+            return self._optimize(expr)
+        finally:
+            self._ctx = None
+
+    def _optimize(self, expr: BinaryOp):
         # Path C: signed comparison via the SF/OF flag pair, e.g.
         #   (rflags_SUB(a,b) & 0x80)>>7  ==  (rflags_SUB(a,b) & 0x800)>>11
         r = self._match_signed_compare(expr)
@@ -180,7 +210,7 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         cc_op = ccall_l.operands[0]
         if not isinstance(cc_op, Const):
             return None
-        decoded = _decode_cc_op(cc_op.value)
+        decoded = _decode_cc_op(cc_op.value, ccall_l.cee_name)
         if decoded is None or decoded[0] != "SUB":
             return None
         width = decoded[1]
@@ -210,11 +240,38 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         co = self._as_const_other(inner)
         if co is None or co[0] != (1 << k):
             return None  # mask must isolate exactly the bit shifted to position 0
-        base = self._peel_converts(co[1])
-        if isinstance(base, DirtyExpression) and isinstance(base.dirty_expr, VEXCCallExpression) \
-                and base.dirty_expr.cee_name in _RFLAGS_HELPERS and len(base.dirty_expr.operands) >= 3:
+        # Walk down to the helper call, tracking the narrowest width the value
+        # passes through so a truncation that drops bit k is never ignored.
+        base = co[1]
+        saved = self._ctx
+        hops = []  # (def_idx, scan_idx, is_mem) for every forwarded definition followed
+        try:
+            for _ in range(_FORWARD_DEPTH_LIMIT + 1):
+                while isinstance(base, Convert):
+                    if k >= min(base.from_bits, base.to_bits):
+                        return None
+                    base = base.operand
+                if isinstance(base, (Load, Register, Tmp)):
+                    scan_before = self._ctx[1] if self._ctx is not None else 0
+                    fwd = self._forward_whole(base)
+                    if fwd is None:
+                        return None
+                    hops.append((fwd[0], scan_before, isinstance(base, Load)))
+                    base = fwd[1]
+                    continue
+                break
+            if not (isinstance(base, DirtyExpression) and isinstance(base.dirty_expr, VEXCCallExpression)
+                    and base.dirty_expr.cee_name in _RFLAGS_HELPERS and len(base.dirty_expr.operands) >= 3):
+                return None
+            for def_idx, scan_before, is_mem in hops:
+                if not self._range_clean(def_idx, scan_before, is_mem):
+                    return None
+            # self._ctx now points at the statement holding the helper call
+            if not self._operands_valid_at_use(base.dirty_expr):
+                return None
             return base.dirty_expr, k
-        return None
+        finally:
+            self._ctx = saved
 
     @staticmethod
     def _negate_pred(cond: Expression) -> Expression:
@@ -270,14 +327,14 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
             return ("const", (expr.value >> bit) & 1)
 
         if isinstance(expr, DirtyExpression) and isinstance(expr.dirty_expr, VEXCCallExpression):
-            ccall = expr.dirty_expr
-            if ccall.cee_name in _RFLAGS_HELPERS and len(ccall.operands) >= 3:
-                return self._flag_predicate(ccall, bit, tags)
-            return None
+            expr = expr.dirty_expr
 
         if isinstance(expr, VEXCCallExpression):
             if expr.cee_name in _RFLAGS_HELPERS and len(expr.operands) >= 3:
-                return self._flag_predicate(expr, bit, tags)
+                resolved = self._flag_predicate(expr, bit, tags)
+                if resolved is not None and resolved[0] == "expr" and not self._operands_valid_at_use(expr):
+                    return None
+                return resolved
             return None
 
         if isinstance(expr, UnaryOp) and expr.op in ("BitwiseNeg", "Not"):
@@ -315,7 +372,309 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
             # Add/Sub/Mul/Sar/etc: not bit-decomposable in general -> bail.
             return None
 
+        if isinstance(expr, (Load, Register, Tmp)):
+            return self._resolve_forwarded_bit(expr, bit, tags)
+
         return None
+
+    # ------------------------------------------------------------------
+    # Block-local forwarding of a stored / assigned value into its reads
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _stack_range(addr, size) -> Optional[Tuple[int, int]]:
+        """Byte range [lo, hi) of an access at a constant stack offset."""
+        if isinstance(addr, StackBaseOffset) and isinstance(addr.offset, int) \
+                and isinstance(size, int) and size > 0:
+            return addr.offset, addr.offset + size
+        return None
+
+    def _collect_inputs(self, expr, regs: List[Tuple[int, int]], tmps: Set[int],
+                        loads: List[Tuple[int, int]], _depth: int = 0) -> bool:
+        """Gather everything ``expr`` reads.  Returns False if ``expr`` is not a
+        pure expression over registers, temporaries and constant-offset
+        little-endian stack loads (calls, dirty helpers other than VEX ccalls,
+        loads through pointers and unknown node types all make it False)."""
+        if _depth > 200:
+            return False
+        if isinstance(expr, Const):
+            return True
+        if isinstance(expr, BasePointerOffset):
+            return isinstance(expr.offset, int)
+        if isinstance(expr, Register):
+            regs.append((expr.reg_offset, expr.reg_offset + max(expr.bits // 8, 1)))
+            return True
+        if isinstance(expr, Tmp):
+            tmps.add(expr.tmp_idx)
+            return True
+        if isinstance(expr, Load):
+            if expr.guard is not None or expr.alt is not None or expr.endness != "Iend_LE":
+                return False
+            rng = self._stack_range(expr.addr, expr.size)
+            if rng is None:
+                return False
+            loads.append(rng)
+            return True
+        if isinstance(expr, UnaryOp):  # includes Convert / Reinterpret
+            return self._collect_inputs(expr.operand, regs, tmps, loads, _depth + 1)
+        if isinstance(expr, BinaryOp):
+            return all(self._collect_inputs(o, regs, tmps, loads, _depth + 1) for o in expr.operands)
+        if isinstance(expr, ITE):
+            return all(self._collect_inputs(o, regs, tmps, loads, _depth + 1)
+                       for o in (expr.cond, expr.iffalse, expr.iftrue))
+        if isinstance(expr, DirtyExpression):
+            if not isinstance(expr.dirty_expr, VEXCCallExpression):
+                return False
+            return self._collect_inputs(expr.dirty_expr, regs, tmps, loads, _depth + 1)
+        if isinstance(expr, VEXCCallExpression):
+            return all(isinstance(o, Expression) and self._collect_inputs(o, regs, tmps, loads, _depth + 1)
+                       for o in expr.operands)
+        return False
+
+    def _is_pure(self, expr) -> bool:
+        """True if evaluating ``expr`` has no side effects (it may read
+        anything, including memory through pointers)."""
+        return self._pure(expr, 0)
+
+    def _pure(self, expr, depth: int) -> bool:
+        if depth > 200:
+            return False
+        if isinstance(expr, (Const, Register, Tmp)):
+            return True
+        if isinstance(expr, BasePointerOffset):
+            return isinstance(expr.offset, int) or self._pure(expr.offset, depth + 1)
+        if isinstance(expr, Load):
+            return expr.guard is None and expr.alt is None and self._pure(expr.addr, depth + 1)
+        if isinstance(expr, UnaryOp):
+            return self._pure(expr.operand, depth + 1)
+        if isinstance(expr, BinaryOp):
+            return all(self._pure(o, depth + 1) for o in expr.operands)
+        if isinstance(expr, ITE):
+            return all(self._pure(o, depth + 1) for o in (expr.cond, expr.iffalse, expr.iftrue))
+        if isinstance(expr, DirtyExpression):
+            return isinstance(expr.dirty_expr, VEXCCallExpression) and self._pure(expr.dirty_expr, depth + 1)
+        if isinstance(expr, VEXCCallExpression):
+            return all(isinstance(o, Expression) and self._pure(o, depth + 1) for o in expr.operands)
+        return False
+
+    def _find_reaching_def(self, target):
+        """Search backwards from the current scan position for the statement
+        that defines ``target``.
+
+        ``target`` is ("mem", byte_offset), ("reg", lo, hi) or ("tmp", idx).
+        Returns (stmt_idx, stmt) or None.  Any statement that could define the
+        target in a way we cannot see (a call, a dirty statement, a guarded
+        store, a store through a non-constant-stack address when looking for
+        memory, a partially overlapping register write) aborts the search.
+
+        This is the cheap, shape-only half of the safety argument: it does not
+        look inside expressions.  A result must still pass _stable_until_use
+        (which rejects side effects nested in expressions) before it is used.
+        """
+        block, scan_idx, _ = self._ctx
+        stmts = block.statements
+        stop = max(-1, scan_idx - 1 - _FORWARD_SCAN_LIMIT)
+        kind = target[0]
+        for i in range(min(scan_idx, len(stmts)) - 1, stop, -1):
+            stmt = stmts[i]
+            if isinstance(stmt, Label):
+                continue
+            if isinstance(stmt, Assignment):
+                dst = stmt.dst
+                if isinstance(dst, Register):
+                    if kind == "reg":
+                        lo, hi = dst.reg_offset, dst.reg_offset + max(dst.bits // 8, 1)
+                        if (lo, hi) == (target[1], target[2]):
+                            return i, stmt
+                        if lo < target[2] and target[1] < hi:
+                            return None  # partial overlap: not modeled
+                    continue
+                if isinstance(dst, Tmp):
+                    if kind == "tmp" and dst.tmp_idx == target[1]:
+                        return i, stmt
+                    continue
+                return None  # unknown destination kind
+            if isinstance(stmt, Store):
+                if stmt.guard is not None:
+                    return None
+                rng = self._stack_range(stmt.addr, stmt.size)
+                if rng is None:
+                    if kind == "mem":
+                        return None  # store through an unknown pointer may alias the slot
+                    continue
+                if kind == "mem" and rng[0] <= target[1] < rng[1]:
+                    return i, stmt
+                continue
+            return None  # Call, DirtyStatement, jumps, anything else
+        return None
+
+    def _stmt_writes(self, stmt):
+        """Summarize what a statement writes: ("reg", lo, hi), ("tmp", idx),
+        ("mem", lo, hi) for a constant stack range, ("mem", None, None) for a
+        store through an unknown pointer, ("none",) for a label -- or None if
+        the statement is not a plain side-effect-free assignment / unguarded
+        store (calls, dirty statements, jumps, calls nested in an expression,
+        guarded stores, ...)."""
+        if isinstance(stmt, Label):
+            return ("none",)
+        if isinstance(stmt, Assignment):
+            if not self._is_pure(stmt.src):
+                return None
+            dst = stmt.dst
+            if isinstance(dst, Register):
+                return ("reg", dst.reg_offset, dst.reg_offset + max(dst.bits // 8, 1))
+            if isinstance(dst, Tmp):
+                return ("tmp", dst.tmp_idx)
+            return None
+        if isinstance(stmt, Store):
+            if stmt.guard is not None:
+                return None
+            if not (self._is_pure(stmt.addr) and self._is_pure(stmt.data)):
+                return None
+            rng = self._stack_range(stmt.addr, stmt.size)
+            if rng is None:
+                return ("mem", None, None)
+            return ("mem", rng[0], rng[1])
+        return None
+
+    def _range_clean(self, lo: int, hi: int, mem_read: bool) -> bool:
+        """True if every statement in [lo, hi) is a plain assignment / store
+        with no hidden side effects, so the shape-only reaching-definition scan
+        over that range can be trusted.  With ``mem_read`` a store through an
+        unknown pointer is also rejected."""
+        stmts = self._ctx[0].statements
+        for i in range(lo, min(hi, len(stmts))):
+            w = self._stmt_writes(stmts[i])
+            if w is None:
+                return False
+            if mem_read and w[0] == "mem" and w[1] is None:
+                return False
+        return True
+
+    def _stable_until_use(self, value: Expression, def_idx: int) -> bool:
+        """True if ``value``, as evaluated by the statement at ``def_idx``, is
+        guaranteed to evaluate to the same thing at the use site: every
+        statement from ``def_idx`` up to the use is free of hidden side effects,
+        and nothing ``value`` reads is written by ``def_idx`` itself or by any
+        later statement before the use."""
+        block, _, use_idx = self._ctx
+        regs: List[Tuple[int, int]] = []
+        tmps: Set[int] = set()
+        loads: List[Tuple[int, int]] = []
+        if not self._collect_inputs(value, regs, tmps, loads):
+            return False
+        stmts = block.statements
+        for i in range(def_idx, min(use_idx, len(stmts))):
+            w = self._stmt_writes(stmts[i])
+            if w is None:
+                return False
+            kind = w[0]
+            if kind == "reg":
+                if any(w[1] < rhi and rlo < w[2] for rlo, rhi in regs):
+                    return False
+            elif kind == "tmp":
+                if w[1] in tmps:
+                    return False
+            elif kind == "mem":
+                if w[1] is None:
+                    if loads:
+                        return False  # unknown pointer may overwrite a slot we read
+                elif any(w[1] < lhi and llo < w[2] for llo, lhi in loads):
+                    return False
+        return True
+
+    def _operands_valid_at_use(self, ccall: VEXCCallExpression) -> bool:
+        """A predicate is built from the helper's operands and placed at the
+        use site.  If the helper call was reached through forwarding it lives in
+        an earlier statement, so its operands must still have the same values
+        when the use executes."""
+        if self._ctx is None:
+            return True
+        _, scan_idx, use_idx = self._ctx
+        if scan_idx >= use_idx:
+            return True  # the call is part of the statement being rewritten
+        return self._stable_until_use(ccall, scan_idx)
+
+    def _locate_def(self, expr: Expression, bit: int):
+        """Find the in-block definition providing bit ``bit`` of the read
+        ``expr``.  Returns (def_idx, value, value_bit) or None.  The result is
+        unverified: callers must check _stable_until_use before relying on it."""
+        if self._ctx is None or self._fwd_depth >= _FORWARD_DEPTH_LIMIT or bit < 0:
+            return None
+        if isinstance(expr, Load):
+            if expr.guard is not None or expr.alt is not None or expr.endness != "Iend_LE":
+                return None
+            rng = self._stack_range(expr.addr, expr.size)
+            if rng is None or bit >= expr.size * 8:
+                return None
+            byte_off = rng[0] + bit // 8
+            found = self._find_reaching_def(("mem", byte_off))
+            if found is None:
+                return None
+            idx, store = found
+            if store.endness != "Iend_LE":
+                return None
+            value = store.data
+            value_bit = (byte_off - store.addr.offset) * 8 + (bit % 8)
+        elif isinstance(expr, Register):
+            found = self._find_reaching_def(
+                ("reg", expr.reg_offset, expr.reg_offset + max(expr.bits // 8, 1)))
+            if found is None:
+                return None
+            idx, value, value_bit = found[0], found[1].src, bit
+        elif isinstance(expr, Tmp):
+            found = self._find_reaching_def(("tmp", expr.tmp_idx))
+            if found is None:
+                return None
+            idx, value, value_bit = found[0], found[1].src, bit
+        else:
+            return None
+        if not isinstance(expr, Load) and bit >= expr.bits:
+            return None
+        if not isinstance(value, Expression) or value_bit >= value.bits:
+            return None
+        return idx, value, value_bit
+
+    def _resolve_forwarded_bit(self, expr: Expression, bit: int, tags: dict) -> _Resolved:
+        located = self._locate_def(expr, bit)
+        if located is None:
+            return None
+        idx, value, value_bit = located
+        saved = self._ctx
+        self._ctx = (saved[0], idx, saved[2])
+        self._fwd_depth += 1
+        try:
+            resolved = self._resolve_bit(value, value_bit, tags)
+        finally:
+            self._ctx = saved
+            self._fwd_depth -= 1
+        if resolved is None:
+            return None
+        # Resolve first, verify second: the (comparatively expensive) check that
+        # the shape-only scan was right to skip [idx, scan) only runs when the
+        # value really does ground out in a flag.
+        if not self._range_clean(idx, saved[1], isinstance(expr, Load)):
+            return None
+        return resolved
+
+    def _forward_whole(self, expr: Expression):
+        """If the read ``expr`` is defined in this block by a single statement
+        writing exactly the bytes read, return (def_idx, value); else None.
+        Unverified -- the caller must check _stable_until_use.  Advances the
+        scan position so a chain of copies can be followed."""
+        if self._ctx is None:
+            return None
+        located = self._locate_def(expr, 0)
+        if located is None:
+            return None
+        idx, value, value_bit = located
+        if value_bit != 0 or value.bits != expr.bits:
+            return None
+        if isinstance(expr, Load):
+            store = self._ctx[0].statements[idx]
+            if store.size != expr.size or store.addr.offset != expr.addr.offset:
+                return None
+        self._ctx = (self._ctx[0], idx, self._ctx[2])
+        return idx, value
 
     def _resolve_and(self, expr: BinaryOp, bit: int, tags: dict) -> _Resolved:
         co = self._as_const_other(expr)
@@ -376,13 +735,18 @@ class FlagConditionRecovery(PeepholeOptimizationExprBase):
         cc_op = ccall.operands[0]
         if not isinstance(cc_op, Const):
             return None
-        decoded = _decode_cc_op(cc_op.value)
+        decoded = _decode_cc_op(cc_op.value, ccall.cee_name)
         if decoded is None:
             return None
         family, width = decoded
         dep1 = ccall.operands[1]
         dep2 = ccall.operands[2]
         ndep = ccall.operands[3] if len(ccall.operands) > 3 else None
+
+        if bit not in _HELPER_FLAG_BITS:
+            # calculate_{r,e}flags_all masks its result to O|S|Z|A|C|P (also
+            # for COPY), so every other bit of the helper's value is zero.
+            return ("const", 0)
 
         if family == "COPY":
             # dep1 holds the raw flags word; bit k is just (dep1 >> k) & 1.

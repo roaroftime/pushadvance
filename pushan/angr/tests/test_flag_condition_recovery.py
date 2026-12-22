@@ -11,9 +11,12 @@ Run standalone (inside the pushan container):
 or just:
     /opt/pushan/bin/python pushan/angr/tests/test_flag_condition_recovery.py
 """
+from ailment import Block
 from ailment.expression import (
     BinaryOp, UnaryOp, Convert, Const, Tmp, DirtyExpression, VEXCCallExpression,
+    Load, Register, StackBaseOffset,
 )
+from ailment.statement import Assignment, Store, Call
 from angr.analyses.decompiler.peephole_optimizations.flag_condition_recovery import (
     FlagConditionRecovery,
 )
@@ -191,6 +194,257 @@ def test_signed_compare_bails_different_calls():
     rf2 = _rflags(0x7, _conv32to64(INPUT), 6)
     cond = BinaryOp(None, "CmpEQ", [_flagbit(rf1, 7), _flagbit(rf2, 11)], False, bits=1)
     assert OPT.optimize(cond) is None
+
+
+# --- helper results carry only O|S|Z|A|C|P: other bits must never become a
+# predicate over dep1 (COPY would otherwise leak e.g. bit 21 of the raw word).
+def test_copy_non_flag_bit_not_leaked():
+    E = _rflags(0x0, Tmp(None, None, 5, 64))
+    assert OPT.optimize(_extract_bit(E, 21)) is None
+    assert OPT.optimize(_extract_bit(E, 1)) is None
+
+
+# --- x86 numbers its cc_ops differently from amd64 (three widths per family) ---
+def test_x86_helper_uses_x86_ccop_numbering():
+    from angr.analyses.decompiler.peephole_optimizations.flag_condition_recovery import _decode_cc_op
+    x86, amd64 = "x86g_calculate_eflags_all", "amd64g_calculate_rflags_all"
+    assert _decode_cc_op(6, x86) == ("SUB", 32) and _decode_cc_op(6, amd64) == ("SUB", 16)
+    assert _decode_cc_op(15, x86) == ("LOGIC", 32) and _decode_cc_op(15, amd64) == ("SBB", 32)
+    assert _decode_cc_op(21, x86) == ("DEC", 32) and _decode_cc_op(22, x86) is None
+    assert _decode_cc_op(28, amd64) == ("DEC", 64) and _decode_cc_op(29, amd64) is None
+    assert _decode_cc_op(0, x86) == ("COPY", 32)
+    # x86 SUBL is cc_op 6: ZF -> a == b over the full 32 bits (not a 16-bit compare)
+    a, b = Tmp(None, None, 0, 32), Tmp(None, None, 1, 32)
+    ops = [_c(6, 32), a, b, _c(0, 32)]
+    E = DirtyExpression(None, VEXCCallExpression(None, x86, ops, bits=32), bits=32)
+    out = OPT.optimize(BinaryOp(None, "Shr", [BinaryOp(None, "And", [_c(0x40, 32), E], False, **TAGS),
+                                              Const(None, None, 6, 8)], False, **TAGS))
+    s = str(out)
+    assert out is not None and "t0" in s and "t1" in s and "Conv" not in s.replace("Conv(1->32", "")
+
+
+# --- Block-local forwarding (VMProtect "ultra": flags word kept in a VM slot) ---
+def _slot(off, size=8):
+    return Load(None, StackBaseOffset(None, 64, off), size, "Iend_LE")
+
+
+def _store(off, data, size=8, **kw):
+    return Store(None, StackBaseOffset(None, 64, off), data, size, "Iend_LE", **kw)
+
+
+def _reg(off, bits=64):
+    return Register(None, None, off, bits)
+
+
+INPUT_SLOT = _slot(32, 4)   # the scanf'd int lives at stack_base+32
+
+
+def _ultra_flag():
+    """rflags(LOGICL, input - 5): ZF <=> input == 5."""
+    sub = BinaryOp(None, "Sub", [INPUT_SLOT, _c(5, 32)], False, **TAGS)
+    return _rflags(0x13, _conv32to64(sub))
+
+
+def _ultra_use(read):
+    """~(0x..f7ea & <read> | 0x815 & ADDL(~input, 5)), bit 6 -- the real
+    just_if_ultra_vmp extraction, with the flags word behind a read."""
+    decoy_call = _rflags(0x3, _conv32to64(UnaryOp(None, "BitwiseNeg", INPUT_SLOT)), 5)
+    decoy = UnaryOp(None, "BitwiseNeg",
+                    BinaryOp(None, "Or",
+                             [_and(_c(0xfffffffffffff7ea), read), _and(_c(0x815), decoy_call)],
+                             False, **TAGS))
+    return _extract_bit(decoy, 6)
+
+
+def _run(stmts, use):
+    blk = Block(0x1000, 0, statements=list(stmts))
+    return OPT.optimize(use, stmt_idx=len(stmts), block=blk)
+
+
+def _is_recovered(out):
+    s = str(out)
+    return out is not None and "rflags" not in s and "- 0x5<32>" in s and "== 0x0<32>" in s
+
+
+def test_forward_stack_store_ultra_shape():
+    stmts = [
+        _store(-456, _ultra_flag()),
+        _store(-40, _slot(-120)),          # unrelated slot copy
+        _store(-88, _reg(64)),             # unrelated register spill
+    ]
+    assert _is_recovered(_run(stmts, _ultra_use(_slot(-456))))
+
+
+def test_forward_needs_block_context():
+    assert OPT.optimize(_ultra_use(_slot(-456))) is None
+
+
+def test_forward_only_sees_earlier_statements():
+    blk = Block(0x1000, 0, statements=[_store(-40, _reg(64)), _store(-456, _ultra_flag())])
+    assert OPT.optimize(_ultra_use(_slot(-456)), stmt_idx=1, block=blk) is None
+
+
+def test_forward_bails_when_slot_overwritten():
+    stmts = [_store(-456, _ultra_flag()), _store(-456, _reg(64))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_partial_overwrite():
+    stmts = [_store(-456, _ultra_flag()), _store(-456, _reg(64, 8), size=1)]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_when_input_overwritten():
+    # the flag was computed from stack_base+32, which then changes
+    stmts = [_store(-456, _ultra_flag()), _store(32, Const(None, None, 7, 32), size=4)]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_when_input_partially_overwritten():
+    stmts = [_store(-456, _ultra_flag()), _store(34, Const(None, None, 7, 8), size=1)]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_call_statement():
+    stmts = [_store(-456, _ultra_flag()), Call(None, _c(0x140001762))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_call_in_expression():
+    call_expr = Call(None, _c(0x140001762), bits=64)
+    for mid in (Assignment(None, _reg(16), call_expr),
+                _store(-40, call_expr),
+                _store(-40, BinaryOp(None, "Add", [call_expr, _c(1)], False, **TAGS))):
+        stmts = [_store(-456, _ultra_flag()), mid]
+        assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_store_through_pointer():
+    ptr_store = Store(None, _reg(16), _c(0), 8, "Iend_LE")
+    stmts = [_store(-456, _ultra_flag()), ptr_store]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_guarded_store():
+    stmts = [_store(-456, _ultra_flag(), guard=Tmp(None, None, 3, 1))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+    stmts = [_store(-456, _ultra_flag()), _store(-40, _c(0), guard=Tmp(None, None, 3, 1))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_bails_on_big_endian():
+    be = Store(None, StackBaseOffset(None, 64, -456), _ultra_flag(), 8, "Iend_BE")
+    assert _run([be], _ultra_use(_slot(-456))) is None
+
+
+def test_forward_partial_width_store():
+    # 4-byte store, 8-byte read: bit 6 lives in the bytes that were written...
+    stmts = [_store(-456, Convert(None, 64, 32, False, _ultra_flag()), size=4)]
+    assert _is_recovered(_run(stmts, _ultra_use(_slot(-456))))
+    # ...but a bit in the upper half was not, so it must not be resolved.
+    upper = _shr(_and(_c(1 << 38), _slot(-456)), 38)
+    assert _run(stmts, upper) is None
+
+
+def test_forward_read_at_byte_offset():
+    # Reading the slot one byte in: bit 6 of the read is bit 14 of the stored
+    # word, which is not a flag bit of the helper (a constant 0), so there is
+    # no predicate to recover.
+    stmts = [_store(-456, _ultra_flag())]
+    assert _run(stmts, _ultra_use(_slot(-455, 4))) is None
+    # The flags word stored one byte above the read's base: ZF is bit 6 + 8.
+    stmts = [_store(-455, _ultra_flag())]
+    assert _is_recovered(_run(stmts, _shr(_and(_c(1 << 14), _slot(-456)), 14)))
+    # ...and bit 6 of that read is byte -456, which nothing in the block wrote.
+    assert _run(stmts, _shr(_and(_c(1 << 6), _slot(-456)), 6)) is None
+
+
+def test_forward_through_tmp():
+    t = Tmp(None, None, 77, 64)
+    stmts = [Assignment(None, t, _ultra_flag()), _store(-40, _reg(64))]
+    assert _is_recovered(_run(stmts, _ultra_use(t)))
+
+
+def test_forward_through_register():
+    r = _reg(16)
+    stmts = [Assignment(None, r, _ultra_flag()), Assignment(None, _reg(24), _c(1))]
+    assert _is_recovered(_run(stmts, _ultra_use(r)))
+
+
+def test_forward_register_bails_on_redefinition_and_partial_write():
+    r = _reg(16)
+    stmts = [Assignment(None, r, _ultra_flag()), Assignment(None, _reg(16, 32), Const(None, None, 1, 32))]
+    assert _run(stmts, _ultra_use(r)) is None      # low half overwritten
+    stmts = [Assignment(None, r, _ultra_flag()), Assignment(None, _reg(17, 8), Const(None, None, 1, 8))]
+    assert _run(stmts, _ultra_use(r)) is None      # one byte overwritten
+
+
+def test_forward_bails_when_register_input_changes():
+    # flag computed from rcx, rcx then reassigned before the use
+    rcx = _reg(24, 32)
+    flag = _rflags(0x13, _conv32to64(BinaryOp(None, "Sub", [rcx, _c(5, 32)], False, **TAGS)))
+    stmts = [_store(-456, flag), Assignment(None, _reg(24), _c(9))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+    stmts = [_store(-456, flag), Assignment(None, _reg(32), _c(9))]   # other register: fine
+    out = _run(stmts, _ultra_use(_slot(-456)))
+    assert out is not None and "rflags" not in str(out)
+
+
+def test_forward_bails_on_self_referential_definition():
+    t = Tmp(None, None, 78, 32)
+    flag = _rflags(0x13, _conv32to64(BinaryOp(None, "Sub", [t, _c(5, 32)], False, **TAGS)))
+    t64 = Tmp(None, None, 78, 64)
+    stmts = [Assignment(None, t64, flag)]          # t78 = rflags(.., t78 - 5): old value is gone
+    assert _run(stmts, _ultra_use(t64)) is None
+
+
+def test_forward_chain_of_copies():
+    stmts = [_store(-456, _ultra_flag()), _store(-464, _slot(-456)), _store(-472, _slot(-464))]
+    assert _is_recovered(_run(stmts, _ultra_use(_slot(-472))))
+
+
+def test_forward_chain_bails_when_origin_input_changes_late():
+    # The flag's input changes *after* the copy: the copy still holds the old
+    # flag, but a predicate over the input would now be evaluated on new data.
+    stmts = [_store(-456, _ultra_flag()), _store(-464, _slot(-456)),
+             _store(32, Const(None, None, 7, 32), size=4)]
+    assert _run(stmts, _ultra_use(_slot(-464))) is None
+
+
+def test_forward_chain_bails_when_middle_slot_changes():
+    stmts = [_store(-456, _ultra_flag()), _store(-464, _slot(-456)), _store(-456, _reg(64))]
+    # -464 still holds the flag and the flag's own input is intact -> fine
+    assert _is_recovered(_run(stmts, _ultra_use(_slot(-464))))
+    # but reading -456 now yields the register
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_non_stack_load_input_bails():
+    # flag computed from *rax: an in-between stack store might alias it
+    deref = Load(None, _reg(16), 4, "Iend_LE")
+    flag = _rflags(0x13, _conv32to64(BinaryOp(None, "Sub", [deref, _c(5, 32)], False, **TAGS)))
+    stmts = [_store(-456, flag), _store(-40, _reg(64))]
+    assert _run(stmts, _ultra_use(_slot(-456))) is None
+
+
+def test_forward_signed_compare_through_slot():
+    rf = _rflags(0x7, _conv32to64(INPUT_SLOT), 5)   # SUBL(input, 5)
+    stmts = [_store(-456, rf), _store(-40, _reg(64))]
+    cond = BinaryOp(None, "CmpNE", [_flagbit(_slot(-456), 7), _flagbit(_slot(-456), 11)], False, bits=1)
+    out = _run(stmts, cond)
+    assert isinstance(out, BinaryOp) and out.op == "CmpLT" and out.signed and "rflags" not in str(out)
+    # input changes before the use -> no rewrite
+    stmts.append(_store(32, Const(None, None, 7, 32), size=4))
+    assert _run(stmts, cond) is None
+
+
+def test_forward_signed_compare_bails_on_narrowed_of():
+    # OF (bit 11) read back through a 1-byte slot read cannot be OF at all
+    rf = _rflags(0x7, _conv32to64(INPUT_SLOT), 5)
+    stmts = [_store(-456, rf)]
+    narrow = Convert(None, 8, 64, False, _slot(-456, 1))
+    cond = BinaryOp(None, "CmpNE", [_flagbit(_slot(-456), 7), _flagbit(narrow, 11)], False, bits=1)
+    assert _run(stmts, cond) is None
 
 
 if __name__ == "__main__":
