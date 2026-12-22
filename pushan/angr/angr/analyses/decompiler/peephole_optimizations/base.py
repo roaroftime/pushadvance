@@ -61,6 +61,34 @@ class PeepholeOptimizationMultiStmtBase:
         raise NotImplementedError("_optimize() is not implemented.")
 
 
+class PeepholeOptimizationBlockBase:
+    """
+    The base class for optimizations that look at a whole AIL block and may add or remove statements.
+    They run after the expression-, statement- and multi-statement-level ones.
+    """
+
+    __slots__ = (
+        "project",
+        "kb",
+        "func_addr",
+    )
+    project: Optional[Project]
+    kb: Optional[KnowledgeBase]
+    func_addr: Optional[int]
+
+    NAME = "Peephole Optimization - Block"
+    DESCRIPTION = "Peephole Optimization - Block"
+
+    def __init__(self, project: Optional[Project], kb: Optional[KnowledgeBase], func_addr: Optional[int] = None):
+        self.project = project
+        self.kb = kb
+        self.func_addr = func_addr
+
+    def optimize(self, block: Block, **kwargs) -> Optional[Block]:
+        """Return a new block, or None if nothing changed."""
+        raise NotImplementedError("optimize() is not implemented.")
+
+
 class PeepholeOptimizationExprBase:
     """
     The base class for all peephole optimizations that are applied on AIL expressions.

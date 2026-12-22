@@ -42,6 +42,14 @@ Soundness.  The evaluator only ever claims what it can prove:
   by stores to constant offsets of the function's own stack frame.  It is still
   invalidated by stores through pointers, guarded stores and calls.
 * Anything not modelled evaluates to "unknown", never to a guess.
+
+Snapshots.  When a value an atom needs *has* been overwritten (or may have
+been: any store may change what a pointer load read) the condition can still be
+recovered by saving the value where it was read: ``to_expr(..., snapshots=[])``
+returns, besides the condition, assignments ``tN = <the original read>`` to be
+inserted in front of the statements that performed the reads, and uses ``tN``
+in the condition.  The inserted expression is the very expression object the
+block evaluated at that point, so the snapshot holds exactly the value read.
 """
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
@@ -60,7 +68,7 @@ from ailment.expression import (
     BasePointerOffset,
     StackBaseOffset,
 )
-from ailment.statement import Assignment, Store, Label
+from ailment.statement import Assignment, Store, Label, Statement
 
 # A bit depends on at most this many atoms; beyond that it becomes unknown.
 MAX_VARS = 4
@@ -70,6 +78,8 @@ MAX_STMTS = 512
 MAX_SYM_NODES = 48
 # Upper bound on distinct atoms per evaluation.
 MAX_ATOMS = 64
+# Upper bound on snapshot temporaries one recovered condition may introduce.
+MAX_SNAPSHOTS = 4
 
 CF_BIT, PF_BIT, AF_BIT, ZF_BIT, SF_BIT, OF_BIT = 0, 2, 4, 6, 7, 11
 FLAG_BITS = (CF_BIT, PF_BIT, AF_BIT, ZF_BIT, SF_BIT, OF_BIT)
@@ -490,6 +500,16 @@ class BlockEvaluator:
         self._memo: Dict[int, tuple] = {}
         self._cur = self._start
         self._ran = False
+
+        # id(leaf node) -> (node, leaf key, index of the statement that read it, the expression read).
+        # Every read that yields a leaf gets a node object of its own, so a node identifies one read.
+        self._leaf_info: Dict[int, tuple] = {}
+        # state of one to_expr() call
+        self._ops: Dict[int, tuple] = {}
+        self._mat_memo: Dict[int, object] = {}
+        self._mat_snaps: Optional[list] = None
+        self._snap_by_read: Dict[tuple, list] = {}
+        self._next_tmp: Optional[int] = None
         # did the evaluation of the use read anything defined inside the block?
         self.used_block_defs = False
 
@@ -693,7 +713,7 @@ class BlockEvaluator:
                     break
                 if wlo is None or (wlo < hi and lo < whi):
                     return _unknown(expr.bits), None  # partially / differently written
-            return _unknown(expr.bits), Sym(expr, frozenset((("reg", lo, hi, self._reg_epoch),)), 1)
+            return _unknown(expr.bits), self._leaf(expr.copy(), ("reg", lo, hi, self._reg_epoch), expr)
 
         if isinstance(expr, Tmp):
             v = self._tmps.get(expr.tmp_idx)
@@ -702,7 +722,7 @@ class BlockEvaluator:
                 if len(v[0]) != expr.bits:
                     return _fit(v[0], expr.bits), None
                 return v
-            return _unknown(expr.bits), Sym(expr, frozenset((("tmp", expr.tmp_idx, self._tmp_epoch),)), 1)
+            return _unknown(expr.bits), self._leaf(expr.copy(), ("tmp", expr.tmp_idx, self._tmp_epoch), expr)
 
         if isinstance(expr, DirtyExpression):
             if isinstance(expr.dirty_expr, VEXCCallExpression):
@@ -845,7 +865,8 @@ class BlockEvaluator:
                         aligned = False
             sym = None
             if keys == {None}:
-                sym = Sym(expr, frozenset((("mem", lo, lo + expr.size, self._mem_epoch),)), 1)
+                node = Load(expr.idx, expr.addr, expr.size, expr.endness, **expr.tags)
+                sym = self._leaf(node, ("mem", lo, lo + expr.size, self._mem_epoch), expr)
             else:
                 self.used_block_defs = True
                 if len(keys) == 1 and aligned:
@@ -871,14 +892,21 @@ class BlockEvaluator:
             bits = self._npoint([a_bits], _read, nbits)
         sym = None
         if a_sym is not None:
-            node = expr if a_sym.expr is expr.addr else Load(expr.idx, a_sym.expr, expr.size, expr.endness, **expr.tags)
+            node = Load(expr.idx, a_sym.expr, expr.size, expr.endness, **expr.tags)
             if self._is_global_address(a_sym.expr):
                 # static data: not overwritten by stores to this frame's stack slots
                 leaf = ("gmem", self._mem_epoch)
             else:
                 leaf = ("anymem", self._anymem_epoch)
             sym = self._mk(node, a_sym.leaves | {leaf}, a_sym.size + 1)
+            if sym is not None:
+                self._leaf_info[id(node)] = (node, leaf, self._cur, expr)
         return bits, sym
+
+    def _leaf(self, node: Expression, key: tuple, orig: Expression) -> Sym:
+        """A symbolic value that is one read of a register, temporary or stack slot."""
+        self._leaf_info[id(node)] = (node, key, self._cur, orig)
+        return Sym(node, frozenset((key,)), 1)
 
     def _is_global_address(self, addr: Expression) -> bool:
         """Is ``addr`` a static-data address of the binary plus an offset, with
@@ -1183,7 +1211,7 @@ class BlockEvaluator:
         self.atoms.append((kind, ae, be, width, leaves, idx if family is None else family, from_flags))
         return ((idx,), 0b10)
 
-    def _leaves_valid(self, leaves: FrozenSet[tuple]) -> bool:
+    def _leaves_valid(self, leaves) -> bool:
         """Do the values an atom reads still hold when the use executes?"""
         for leaf in leaves:
             kind = leaf[0]
@@ -1222,18 +1250,170 @@ class BlockEvaluator:
     def uses_flag_atoms(self, bit: Bit) -> bool:
         return bit is not None and any(self.atoms[v][6] for v in bit[0])
 
-    def to_expr(self, bit: Bit, tags: dict) -> Optional[Expression]:
-        """An AIL boolean expression equal to ``bit`` at the use site, or None
-        if it is unknown or depends on a value that is no longer available."""
+    def to_expr(self, bit: Bit, tags: dict, snapshots: Optional[list] = None) -> Optional[Expression]:
+        """An AIL boolean expression equal to ``bit`` at the use site.
+
+        Without ``snapshots`` the result is None if the function is unknown or
+        depends on a value that is no longer available at the use.  With a
+        list, such values are saved instead: ``(stmt_idx, Assignment)`` pairs
+        are appended, each to be inserted in front of statement ``stmt_idx`` of
+        the block as it was evaluated, and the expression refers to the
+        temporaries they assign.  None is still returned if that is not
+        possible."""
         if bit is None:
             return None
+        self._ops = {}
+        self._mat_memo = {}
+        self._mat_snaps = [] if snapshots is not None else None
+        self._snap_by_read = {}
         for v in bit[0]:
-            if not self._leaves_valid(self.atoms[v][4]):
-                return None
-        return self._synth(bit[0], bit[1], tags)
+            _, a, b, _, leaves, _, _ = self.atoms[v]
+            if snapshots is None:
+                if not self._leaves_valid(leaves):
+                    return None
+                self._ops[v] = (a, b)
+            else:
+                ma = self._mat(a, 0)
+                mb = self._mat(b, 0) if ma is not None else None
+                if ma is None or mb is None:
+                    return None
+                self._ops[v] = (ma, mb)
+        expr = self._synth(bit[0], bit[1], tags)
+        if snapshots is not None:
+            snapshots.extend(self._mat_snaps)
+        return expr
+
+    # ------------------------------------------------------------------
+    # Making operand expressions valid at the use (snapshots)
+    # ------------------------------------------------------------------
+    def _mat(self, e: Expression, depth: int) -> Optional[Expression]:
+        """``e`` rewritten so that it evaluates at the use to what it denoted
+        when its leaves were read, saving overwritten leaves in temporaries."""
+        if depth > 4 * MAX_SYM_NODES:
+            return None
+        key = id(e)
+        if key in self._mat_memo:
+            return self._mat_memo[key]
+        out: Optional[Expression]
+        info = self._leaf_info.get(key)
+        if info is not None and info[0] is e:
+            _, leaf, read_idx, _ = info
+            if read_idx >= self._use or self._leaves_valid((leaf,)):
+                out = e
+                if isinstance(e, Load) and leaf[0] in ("anymem", "gmem"):
+                    # the memory is unchanged; the pointer it was read through must be, too
+                    addr = self._mat(e.addr, depth + 1)
+                    if addr is None:
+                        out = self._snapshot(info)
+                    elif addr is not e.addr:
+                        out = Load(e.idx, addr, e.size, e.endness, **e.tags)
+            else:
+                out = self._snapshot(info)
+        elif isinstance(e, Const) or (isinstance(e, BasePointerOffset) and isinstance(e.offset, int)):
+            out = e
+        elif isinstance(e, Convert):
+            op = self._mat(e.operand, depth + 1)
+            if op is None:
+                out = None
+            elif op is e.operand:
+                out = e
+            else:
+                out = Convert(e.idx, e.from_bits, e.to_bits, e.is_signed, op, from_type=e.from_type,
+                              to_type=e.to_type, rounding_mode=e.rounding_mode, **e.tags)
+        elif type(e) is UnaryOp:  # pylint:disable=unidiomatic-typecheck
+            op = self._mat(e.operand, depth + 1)
+            if op is None:
+                out = None
+            elif op is e.operand:
+                out = e
+            else:
+                out = UnaryOp(e.idx, e.op, op, **e.tags)
+        elif isinstance(e, BinaryOp):
+            x = self._mat(e.operands[0], depth + 1)
+            y = self._mat(e.operands[1], depth + 1) if x is not None else None
+            if x is None or y is None:
+                out = None
+            elif x is e.operands[0] and y is e.operands[1]:
+                out = e
+            else:
+                out = BinaryOp(e.idx, e.op, [x, y], e.signed, bits=e.bits, floating_point=e.floating_point,
+                               rounding_mode=e.rounding_mode, **e.tags)
+        elif isinstance(e, ITE):
+            c = self._mat(e.cond, depth + 1)
+            f = self._mat(e.iffalse, depth + 1) if c is not None else None
+            t = self._mat(e.iftrue, depth + 1) if f is not None else None
+            if c is None or f is None or t is None:
+                out = None
+            elif c is e.cond and f is e.iffalse and t is e.iftrue:
+                out = e
+            else:
+                out = ITE(e.idx, c, f, t, **e.tags)
+        else:
+            out = None  # a read that is not a tracked leaf, or a node we do not rebuild
+        self._mat_memo[key] = out
+        return out
+
+    def _snapshot(self, info: tuple) -> Optional[Expression]:
+        """A fresh temporary holding the value of a leaf, assigned where it was read."""
+        if self._mat_snaps is None:
+            return None
+        node, leaf, read_idx, orig = info
+        if not self._start <= read_idx < self._use:
+            return None
+        bits = getattr(node, "bits", None)
+        if not isinstance(bits, int) or bits <= 0 or getattr(orig, "bits", None) != bits:
+            return None
+        # The same value read twice by one statement needs one temporary.  A "mem", "reg" or "tmp" key names
+        # the location; a pointer-load key does not, so there the address expressions are compared as well.
+        for other, tmp in self._snap_by_read.get((leaf, read_idx), ()):
+            if tmp.bits == bits and (leaf[0] in ("mem", "reg", "tmp") or other.likes(node)):
+                return tmp
+        if len(self._mat_snaps) >= MAX_SNAPSHOTS:
+            return None
+        idx = self._fresh_tmp_idx()
+        if idx is None:
+            return None
+        stmt = self._stmts[read_idx]
+        tmp = Tmp(None, None, idx, bits, **getattr(orig, "tags", {}))
+        self._mat_snaps.append((read_idx, Assignment(None, tmp, orig, **getattr(stmt, "tags", {}))))
+        self._snap_by_read.setdefault((leaf, read_idx), []).append((node, tmp))
+        return tmp
+
+    def _fresh_tmp_idx(self) -> Optional[int]:
+        """A temporary index no statement of the block uses."""
+        if self._next_tmp is None:
+            highest = -1
+            seen = set()
+            stack: list = list(self._stmts)
+            budget = 2_000_000
+            while stack:
+                o = stack.pop()
+                budget -= 1
+                if budget < 0:
+                    return None
+                if isinstance(o, (list, tuple)):
+                    stack.extend(o)
+                    continue
+                if not isinstance(o, (Expression, Statement)) or id(o) in seen:
+                    continue
+                seen.add(id(o))
+                if isinstance(o, Tmp):
+                    if isinstance(o.tmp_idx, int) and o.tmp_idx > highest:
+                        highest = o.tmp_idx
+                    continue
+                for cls in type(o).__mro__:
+                    for name in getattr(cls, "__slots__", ()):
+                        child = getattr(o, name, None)
+                        if isinstance(child, (Expression, Statement, list, tuple)):
+                            stack.append(child)
+            self._next_tmp = highest + 1
+        idx = self._next_tmp
+        self._next_tmp += 1
+        return idx
 
     def _atom_expr(self, v: int, negate: bool, tags: dict) -> Expression:
-        kind, a, b, width, _, _, _ = self.atoms[v]
+        kind, _, _, width, _, _, _ = self.atoms[v]
+        a, b = self._ops[v]
         if kind == K_EQ:
             return BinaryOp(None, "CmpNE" if negate else "CmpEQ", [a, b], False, bits=1, **tags)
         if kind == K_ULT:
@@ -1254,7 +1434,8 @@ class BlockEvaluator:
             if f != fam or kind not in _KIND_ORDER or kind in pos:
                 return None
             pos[kind] = i
-        _, a, b, width, _, _, _ = self.atoms[vars_[0]]
+        width = self.atoms[vars_[0]][3]
+        a, b = self._ops[vars_[0]]
 
         def _value(j4: int) -> int:
             j = 0

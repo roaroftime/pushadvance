@@ -37,12 +37,14 @@ from ...analyses.reaching_definitions import ReachingDefinitionsAnalysis
 from ...errors import SimMemoryMissingError
 from .. import Analysis, register_analysis
 from .peephole_optimizations import (
+    BLOCK_OPTS,
     MULTI_STMT_OPTS,
     STMT_OPTS,
     EXPR_OPTS,
     PeepholeOptimizationStmtBase,
     PeepholeOptimizationExprBase,
     PeepholeOptimizationMultiStmtBase,
+    PeepholeOptimizationBlockBase,
 )
 from .utils import peephole_optimize_exprs, peephole_optimize_stmts, peephole_optimize_multistmts
 
@@ -401,6 +403,7 @@ class BlockSimplifier(Analysis):
             self._expr_peephole_opts = [cls(self.project, self.kb, self.func_addr) for cls in EXPR_OPTS]
             self._stmt_peephole_opts = [cls(self.project, self.kb, self.func_addr) for cls in STMT_OPTS]
             self._multistmt_peephole_opts = [cls(self.project, self.kb, self.func_addr) for cls in MULTI_STMT_OPTS]
+            self._block_peephole_opts = [cls(self.project, self.kb, self.func_addr) for cls in BLOCK_OPTS]
         else:
             self._expr_peephole_opts = [
                 cls(self.project, self.kb, self.func_addr)
@@ -416,6 +419,11 @@ class BlockSimplifier(Analysis):
                 cls(self.project, self.kb, self.func_addr)
                 for cls in peephole_optimizations
                 if issubclass(cls, PeepholeOptimizationMultiStmtBase)
+            ]
+            self._block_peephole_opts = [
+                cls(self.project, self.kb, self.func_addr)
+                for cls in peephole_optimizations
+                if issubclass(cls, PeepholeOptimizationBlockBase)
             ]
 
         self.result_block = None
@@ -972,9 +980,14 @@ class BlockSimplifier(Analysis):
 
         statements, multi_stmts_updated = peephole_optimize_multistmts(new_block, self._multistmt_peephole_opts)
 
-        if not multi_stmts_updated:
-            return new_block
-        new_block = new_block.copy(statements=statements)
+        if multi_stmts_updated:
+            new_block = new_block.copy(statements=statements)
+
+        # block-level optimizations may insert or remove statements
+        for opt in self._block_peephole_opts:
+            r = opt.optimize(new_block)
+            if r is not None:
+                new_block = r
         return new_block
 
 

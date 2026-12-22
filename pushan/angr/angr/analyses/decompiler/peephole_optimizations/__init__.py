@@ -56,12 +56,18 @@ from .remove_unused_ndep import RemoveUnusedNdeps
 from .flag_condition_recovery import FlagConditionRecovery
 from .masked_select_to_ite import MaskedSelectToITE
 from .ite_hoist import ITEHoisting
-from .vm_condition_evaluation import VMConditionEvaluation
+from .vm_condition_evaluation import VMConditionEvaluation, VMConditionSnapshot
 #from .inlined_strcpy import InlinedStrcpy
 #from .inlined_strcpy_consolidation import InlinedStrcpyConsolidation
 
-from .base import PeepholeOptimizationExprBase, PeepholeOptimizationStmtBase, PeepholeOptimizationMultiStmtBase
+from .base import (
+    PeepholeOptimizationExprBase,
+    PeepholeOptimizationStmtBase,
+    PeepholeOptimizationMultiStmtBase,
+    PeepholeOptimizationBlockBase,
+)
 
+BLOCK_OPTS: List[Type[PeepholeOptimizationBlockBase]] = []
 MULTI_STMT_OPTS: List[Type[PeepholeOptimizationMultiStmtBase]] = []
 STMT_OPTS: List[Type[PeepholeOptimizationStmtBase]] = []
 EXPR_OPTS: List[Type[PeepholeOptimizationExprBase]] = []
@@ -80,5 +86,8 @@ for v in _g.values():
         and v is not PeepholeOptimizationMultiStmtBase
     ):
         MULTI_STMT_OPTS.append(v)
+
+    if isinstance(v, type) and issubclass(v, PeepholeOptimizationBlockBase) and v is not PeepholeOptimizationBlockBase:
+        BLOCK_OPTS.append(v)
 
 _g = None

@@ -28,7 +28,9 @@ from angr.analyses.decompiler.peephole_optimizations._block_eval import (
     BlockEvaluator, concrete_flags, decode_cc_op, ZERO, ONE, b_and, b_or, b_xor, b_not,
 )
 from angr.analyses.decompiler.peephole_optimizations import vm_condition_evaluation
-from angr.analyses.decompiler.peephole_optimizations.vm_condition_evaluation import VMConditionEvaluation
+from angr.analyses.decompiler.peephole_optimizations.vm_condition_evaluation import (
+    VMConditionEvaluation, VMConditionSnapshot,
+)
 
 vm_condition_evaluation.RAISE_ERRORS = True   # a crash in the pass must fail the test, not be logged
 
@@ -425,6 +427,128 @@ def _no_table(out):
     return out is None or "0x405000" not in str(out)
 
 
+def _recover_with_snapshots(stmts, cond, **kw):
+    blk = Block(0x1000, 0, statements=list(stmts) + [cjump(cond)])
+    ev = BlockEvaluator(blk, len(stmts), **kw)
+    snaps = []
+    out = ev.to_expr(ev.evaluate_bool(cond), TAGS, snapshots=snaps)
+    return out, snaps
+
+
+def test_snapshot_of_pointer_operand():
+    # if (*p == 5): the value is read through a pointer, then the VM writes its
+    # stack -- any of those stores might (as far as can be proven) change *p.
+    p = Load(None, reg(16), 4, "Iend_LE")
+    stmts = [
+        store(-320, p),
+        store(-340, rflags(SUBL, conv(slot(-320, 4), 64), c(5))),
+        store(-320, c(0x1234, 32)),
+        store(-360, slot(-340)),
+    ]
+    cond = _nz(_bit(slot(-360), 6))
+    assert recover(stmts, cond) is None
+    out, snaps = _recover_with_snapshots(stmts, cond)
+    assert out is not None and out.op == "CmpEQ" and "rflags" not in str(out)
+    assert len(snaps) == 1 and snaps[0][0] == 0
+    saved = snaps[0][1]
+    assert isinstance(saved, Assignment) and isinstance(saved.dst, Tmp) and saved.src is p
+    assert out.operands[0].likes(saved.dst)
+    # even the store that files the value away counts: it could be the pointer's target
+    out, snaps = _recover_with_snapshots(stmts[:1] + [cjump(c(0, 1))][:0], _nz(_bit(rflags(SUBL, conv(slot(-320, 4), 64), c(5)), 6)))
+    assert out is not None and len(snaps) == 1
+    # with no store at all since the read, nothing needs saving
+    quiet = [Assignment(None, tmp(1, 32), p), Assignment(None, tmp(2), rflags(SUBL, conv(tmp(1, 32), 64), c(5)))]
+    out, snaps = _recover_with_snapshots(quiet, _nz(_bit(tmp(2), 6)))
+    assert out is not None and not snaps and "Load(addr=" in str(out)
+
+
+def test_snapshot_of_overwritten_register_and_slot():
+    flags = rflags(SUBL, conv(reg(24, 32), 64), conv(slot(-244, 4), 64))
+    stmts = [store(-100, flags), Assignment(None, reg(24), c(9)), store(-244, c(7, 32))]
+    cond = _nz(binop("Xor", _bit(slot(-100), 7), _bit(slot(-100), 11)))
+    assert recover(stmts, cond) is None
+    out, snaps = _recover_with_snapshots(stmts, cond)
+    assert out.op == "CmpLT" and out.signed and len(snaps) == 2
+    assert all(at == 0 for at, _ in snaps)
+    assert {str(a.src) for _, a in snaps} == {str(reg(24, 32)), str(slot(-244, 4))}
+    assert len({a.dst.tmp_idx for _, a in snaps}) == 2
+
+
+def test_snapshot_of_table_index_only():
+    # table[i] with i overwritten later: the table entry is intact (static
+    # data, only stack stores since), so saving the index is enough
+    def is_static(addr):
+        return 0x400000 <= addr < 0x500000
+
+    idx = slot(-0x40c, 4)
+    entry = Load(None, binop("Add", c(0x405000), conv(binop("Mul", idx, c(4, 32)), 64)), 4, "Iend_LE")
+    stmts = [store(-320, entry), store(-340, rflags(SUBL, conv(slot(-320, 4), 64), c(0))),
+             store(-0x40c, c(1, 32))]
+    out, snaps = _recover_with_snapshots(stmts, _nz(_bit(slot(-340), 6)), is_static_addr=is_static)
+    assert out is not None and len(snaps) == 1
+    assert str(snaps[0][1].src) == str(idx) and "0x405000" in str(out) and "Load(addr=(" in str(out)
+
+
+def test_snapshots_of_two_pointer_loads_in_one_statement_stay_apart():
+    # found by the fuzzer: t = *p & *q read by one statement are two values
+    p_, q_ = Load(None, reg(16), 4, "Iend_LE"), Load(None, reg(32), 4, "Iend_LE")
+    stmts = [Assignment(None, tmp(7), rflags(SUBL, conv(p_, 64), conv(q_, 64))), store(-100, c(0))]
+    out, snaps = _recover_with_snapshots(stmts, _nz(_bit(tmp(7), 6)))
+    assert out is not None and out.op == "CmpEQ" and len(snaps) == 2
+    assert len({a.dst.tmp_idx for _, a in snaps}) == 2 and not out.operands[0].likes(out.operands[1])
+    assert {str(a.src) for _, a in snaps} == {str(p_), str(q_)}
+    # the very same load twice is one value
+    stmts = [Assignment(None, tmp(7), rflags(SUBL, conv(binop("And", p_, Load(None, reg(16), 4, "Iend_LE")), 64), c(5))),
+             store(-100, c(0))]
+    out, snaps = _recover_with_snapshots(stmts, _nz(_bit(tmp(7), 6)))
+    assert out is not None and len(snaps) == 1
+
+
+def test_snapshot_limit_and_fresh_tmp():
+    # more operands to save than MAX_SNAPSHOTS allows -> no recovery rather than a pile of temporaries
+    words = [rflags(SUBL, conv(Load(None, reg(16 + 8 * i), 4, "Iend_LE"), 64), c(5)) for i in range(be.MAX_SNAPSHOTS + 1)]
+    stmts = [store(-100 - 16 * i, w) for i, w in enumerate(words)] + [store(-600, c(0))]
+    x = _bit(slot(-100), 6)
+    for i in range(1, len(words)):
+        x = binop("Xor", x, _bit(slot(-100 - 16 * i), 6))
+    out, snaps = _recover_with_snapshots(stmts, _nz(x))
+    assert out is None
+    # the temporary is new to the block
+    p = Load(None, reg(16), 4, "Iend_LE")
+    stmts = [Assignment(None, tmp(41), c(1)), store(-320, p), store(-340, rflags(SUBL, conv(slot(-320, 4), 64), tmp(41))),
+             store(-320, c(0, 32))]
+    out, snaps = _recover_with_snapshots(stmts, _nz(_bit(slot(-340), 6)))
+    assert out is not None and snaps and all(a.dst.tmp_idx > 41 for _, a in snaps)
+
+
+def test_block_pass_inserts_snapshot():
+    p = Load(None, reg(16), 4, "Iend_LE")
+    stmts = [
+        store(-320, p),
+        store(-340, rflags(SUBL, conv(slot(-320, 4), 64), c(5))),
+        store(-320, c(0x1234, 32)),
+        store(-360, slot(-340)),
+    ]
+    cond = _nz(binop("Or", _bit(slot(-360), 6), binop("Xor", _bit(slot(-360), 7), _bit(slot(-360), 11))))
+    blk = Block(0x1000, 0, statements=stmts + [cjump(cond)])
+    snap_pass = VMConditionSnapshot(None, None)
+    assert PASS.optimize(blk.statements[-1], stmt_idx=len(stmts), block=blk) is None   # needs a snapshot
+    new = snap_pass.optimize(blk)
+    assert new is not None and len(new.statements) == len(blk.statements) + 1
+    first, jump = new.statements[0], new.statements[-1]
+    assert isinstance(first, Assignment) and first.src is p
+    assert jump.condition.op == "CmpLE" and jump.condition.signed and jump.condition.operands[0].likes(first.dst)
+    assert new.statements[1:-1] == blk.statements[:-1] and jump.true_target is blk.statements[-1].true_target
+    # idempotent, and it leaves alone what needs no snapshot or is not a flag condition
+    assert snap_pass.optimize(new) is None
+    quiet = [Assignment(None, tmp(1, 32), p), Assignment(None, tmp(2), rflags(SUBL, conv(tmp(1, 32), 64), c(5)))]
+    qcond = _nz(binop("Or", _bit(tmp(2), 6), binop("Xor", _bit(tmp(2), 7), _bit(tmp(2), 11))))
+    blk3 = Block(0x1000, 0, statements=quiet + [cjump(qcond)])
+    assert snap_pass.optimize(blk3) is None                                             # no snapshot needed ...
+    assert PASS.optimize(blk3.statements[-1], stmt_idx=2, block=blk3) is not None      # ... the plain pass does it
+    assert snap_pass.optimize(Block(0x1000, 0, statements=stmts)) is None               # no jump at the end
+
+
 def test_plain_comparisons_become_atoms():
     a, b = slot(-8, 4), slot(-16, 4)
     stmts = [Assignment(None, tmp(1, 1), binop("CmpLT", a, b, True, bits=1)),
@@ -478,19 +602,43 @@ class _FuzzPass(VMConditionEvaluation):
 FUZZ_PASS = _FuzzPass(object(), None)
 
 
-class Machine:
-    """A tiny concrete AIL interpreter."""
+class _FuzzSnapshotPass(VMConditionSnapshot):
+    __slots__ = ()
 
-    def __init__(self, rnd):
-        self.rnd = rnd
+    def _read_ro(self, addr, size, endness):
+        return None
+
+    def _is_static_addr(self, addr):
+        return _fuzz_is_static(addr)
+
+
+class Machine:
+    """A tiny concrete AIL interpreter.
+
+    Everything not explicitly written has a value that is a fixed function of
+    (seed, location), independent of the order in which locations are first
+    read -- so the same program with extra statements inserted starts from the
+    same state."""
+
+    def __init__(self, seed):
+        self.seed = seed
+        self.gen = 0          # bumped by every call: all unwritten state changes
         self.mem = {}
         self.regs = {}
         self.tmps = {}
 
+    def _h(self, kind, key):
+        m = (1 << 64) - 1
+        x = (self.seed * 1000003 + self.gen * 8191 + kind * 131071 + (key & m) * 2654435761) & m
+        x ^= x >> 29
+        x = (x * 0xBF58476D1CE4E5B9) & m
+        x ^= x >> 32
+        x = (x * 0x94D049BB133111EB) & m
+        return x ^ (x >> 31)
+
     def byte(self, addr):
-        if addr not in self.mem:
-            self.mem[addr] = self.rnd.getrandbits(8)
-        return self.mem[addr]
+        v = self.mem.get(addr)
+        return self._h(1, addr) & 0xFF if v is None else v
 
     def read(self, addr, size):
         return sum(self.byte(addr + i) << (8 * i) for i in range(size))
@@ -500,17 +648,14 @@ class Machine:
             self.mem[addr + i] = (value >> (8 * i)) & 0xFF
 
     def regbyte(self, off):
-        if off not in self.regs:
-            self.regs[off] = self.rnd.getrandbits(8)
-        return self.regs[off]
+        v = self.regs.get(off)
+        return self._h(2, off) & 0xFF if v is None else v
 
     def havoc(self):
-        for k in list(self.mem):
-            self.mem[k] = self.rnd.getrandbits(8)
-        for k in list(self.regs):
-            self.regs[k] = self.rnd.getrandbits(8)
-        for k in list(self.tmps):
-            self.tmps[k] = self.rnd.getrandbits(64)
+        self.gen += 1
+        self.mem.clear()
+        self.regs.clear()
+        self.tmps.clear()
 
     def ev(self, e):
         if isinstance(e, Const):
@@ -520,9 +665,10 @@ class Machine:
         if isinstance(e, Register):
             return sum(self.regbyte(e.reg_offset + i) << (8 * i) for i in range(e.bits // 8))
         if isinstance(e, Tmp):
-            if e.tmp_idx not in self.tmps:
-                self.tmps[e.tmp_idx] = self.rnd.getrandbits(64)
-            return self.tmps[e.tmp_idx] & ((1 << e.bits) - 1)
+            v = self.tmps.get(e.tmp_idx)
+            if v is None:
+                v = self._h(3, e.tmp_idx)
+            return v & ((1 << e.bits) - 1)
         if isinstance(e, Load):
             return self.read(self.ev(e.addr), e.size)
         if isinstance(e, Convert):
@@ -736,9 +882,46 @@ class Gen:
         return binop(self.rnd.choice(["CmpEQ", "CmpNE"]), x, c(0), bits=1)
 
 
+def _apply_snapshots(stmts, snapshots):
+    out = list(stmts)
+    for at, assignment in sorted(snapshots, key=lambda item: -item[0]):
+        out.insert(at, assignment)
+    return out
+
+
+def _initial_state(rnd):
+    """Explicit initial bytes: pointer registers that alias the slots or the
+    globals, and values biased towards the constants the programs compare with."""
+    regs, mem = {}, {}
+    for ro in (16, 32):
+        if rnd.random() < 0.3:
+            ptr = GLOBAL_BASE + rnd.randrange(0, 0x50)     # pointer stores can hit the globals too
+        else:
+            ptr = STACK_BASE + rnd.randrange(SLOT_LO, SLOT_HI - 8)
+        for i in range(8):
+            regs[ro + i] = (ptr >> (8 * i)) & 0xFF
+    for off in range(SLOT_LO, SLOT_HI):
+        mem[STACK_BASE + off] = rnd.choice([0, 0, 5, 4, 6, 0xFF, 0x80, 0x7F, rnd.getrandbits(8)])
+    for off in range(0, 0x60):
+        mem[GLOBAL_BASE + off] = rnd.choice([0, 0, 0, 5, 0xFF, rnd.getrandbits(8)])
+    return regs, mem
+
+
+def _run(seed, regs, mem, stmts, cond):
+    m = Machine(seed)
+    m.regs.update(regs)
+    m.mem.update(mem)
+    for s in stmts:
+        m.step(s)
+    return m.ev(cond)
+
+
+FUZZ_SNAP = _FuzzSnapshotPass(object(), None)
+
+
 def _run_fuzz(seed, programs, states):
     rnd = random.Random(seed)
-    recovered = rewritten = checked = 0
+    stats = {"recovered": 0, "rewritten": 0, "with_snapshots": 0, "snap_rewritten": 0, "checked": 0}
     for pi in range(programs):
         gen = Gen(rnd)
         stmts = [gen.stmt() for _ in range(rnd.randrange(1, 14))]
@@ -751,47 +934,51 @@ def _run_fuzz(seed, programs, states):
         bit = ev.evaluate_bool(cond)
         new_cond = ev.to_expr(bit, TAGS)
         new_stmt = FUZZ_PASS.optimize(blk.statements[use], stmt_idx=use, block=blk)
-        if new_cond is None and new_stmt is None:
+        # the same function, with overwritten operands saved in temporaries
+        snaps = []
+        snap_cond = ev.to_expr(bit, TAGS, snapshots=snaps)
+        if new_cond is not None:
+            assert snap_cond is not None and not snaps, "snapshots taken although nothing was overwritten"
+        snap_stmts = _apply_snapshots(stmts, snaps)
+        # ... and the block-level pass, which does the insertion itself
+        blk2 = Block(0x1000, 0, statements=stmts + [cjump(cond)])
+        new_blk = FUZZ_SNAP.optimize(blk2)
+        if new_cond is None and new_stmt is None and snap_cond is None and new_blk is None:
             continue
-        recovered += new_cond is not None
-        rewritten += new_stmt is not None
+        stats["recovered"] += new_cond is not None
+        stats["rewritten"] += new_stmt is not None
+        stats["with_snapshots"] += bool(snaps)
+        stats["snap_rewritten"] += new_blk is not None
+        variants = [("to_expr", stmts, new_cond),
+                    ("pass", stmts, None if new_stmt is None else new_stmt.condition),
+                    ("to_expr+snapshots", snap_stmts, snap_cond),
+                    ("block pass", None if new_blk is None else new_blk.statements[:-1],
+                     None if new_blk is None else new_blk.statements[-1].condition)]
         for si in range(states):
-            m = Machine(random.Random(seed * 1000003 + pi * 131 + si))
-            # make pointer registers alias the slot area, and bias the values
-            # towards the interesting neighbourhood of the constants used
-            for ro in (16, 32):
-                if rnd.random() < 0.3:
-                    ptr = GLOBAL_BASE + rnd.randrange(0, 0x50)     # pointer stores can hit the globals too
-                else:
-                    ptr = STACK_BASE + rnd.randrange(SLOT_LO, SLOT_HI - 8)
-                for i in range(8):
-                    m.regs[ro + i] = (ptr >> (8 * i)) & 0xFF
-            for off in range(SLOT_LO, SLOT_HI):
-                m.mem[STACK_BASE + off] = rnd.choice([0, 0, 5, 4, 6, 0xFF, 0x80, 0x7F, rnd.getrandbits(8)])
-            for off in range(0, 0x60):
-                m.mem[GLOBAL_BASE + off] = rnd.choice([0, 0, 0, 5, 0xFF, rnd.getrandbits(8)])
-            for s in stmts:
-                m.step(s)
-            want = m.ev(cond)
-            for label, got_expr in (("to_expr", new_cond), ("pass", None if new_stmt is None else new_stmt.condition)):
+            mseed = seed * 1000003 + pi * 131 + si
+            regs, mem = _initial_state(rnd)
+            want = _run(mseed, regs, mem, stmts, cond)
+            for label, prog, got_expr in variants:
                 if got_expr is None:
                     continue
-                got = m.ev(got_expr)
-                assert bool(got) == bool(want), "MISMATCH seed=%d program=%d state=%d via %s\n%s\n--- cond: %s\n--- new:  %s" % (
-                    seed, pi, si, label, "\n".join(str(s) for s in stmts), cond, got_expr)
-                checked += 1
-    return recovered, rewritten, checked
+                got = _run(mseed, regs, mem, prog, got_expr)
+                assert bool(got) == bool(want), "MISMATCH seed=%d program=%d state=%d via %s\n%s\n--- cond: %s\n--- new:  %s\n--- snapshots: %s" % (
+                    seed, pi, si, label, "\n".join(str(s) for s in stmts), cond, got_expr,
+                    [(at, str(a)) for at, a in snaps])
+                stats["checked"] += 1
+    return stats
 
 
 def test_differential_fuzz():
     programs = int(os.environ.get("BLOCK_EVAL_FUZZ_PROGRAMS", "1500"))
     seed = int(os.environ.get("BLOCK_EVAL_FUZZ_SEED", "20261222"))
-    recovered, rewritten, checked = _run_fuzz(seed, programs, 6)
-    print("    fuzz: %d programs, %d recovered, %d rewritten by the pass, %d comparisons" % (
-        programs, recovered, rewritten, checked))
+    stats = _run_fuzz(seed, programs, 6)
+    print("    fuzz: %d programs: %s" % (programs, ", ".join("%s=%d" % kv for kv in stats.items())))
     # the fuzzer must actually exercise the recovery, or it proves nothing
-    assert recovered >= programs // 20, recovered
-    assert rewritten >= programs // 60, rewritten
+    assert stats["recovered"] >= programs // 20, stats
+    assert stats["rewritten"] >= programs // 60, stats
+    assert stats["with_snapshots"] >= programs // 60, stats
+    assert stats["snap_rewritten"] >= programs // 200, stats
 
 
 if __name__ == "__main__":
