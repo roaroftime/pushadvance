@@ -215,34 +215,64 @@ class EagerEvaluation(PeepholeOptimizationExprBase):
                     expr.idx, "Xor", (expr0.operands[1], expr1.operands[1]), expr.signed, bits=expr.bits, **expr.tags
                 )
                 return new_expr
-            elif isinstance(expr0, BinaryOp) and isinstance(expr1, BinaryOp) and \
-                    expr0.op == "Xor" and expr1.op == "Xor" and \
-                    expr0.operands[1].likes(expr1.operands[1]):
-                import ipdb;ipdb.set_trace()
-            elif isinstance(expr0, BinaryOp) and isinstance(expr1, BinaryOp) and \
-                 expr0.op == "Xor" and expr1.op == "Xor" and \
-                 expr0.operands[1].likes(expr1.operands[0]):
-                import ipdb;
-                ipdb.set_trace()
-                # xor(xor(a,b), xor(a,c)) = xor(b,c)
+
+        elif expr.op in {"CmpEQ", "CmpNE", "CmpLT", "CmpLE", "CmpGT", "CmpGE"}:
+            if isinstance(expr.operands[0], Const) and isinstance(expr.operands[1], Const):
+                a = expr.operands[0].value
+                b = expr.operands[1].value
+                if expr.signed:
+                    a = EagerEvaluation._to_signed(a, expr.operands[0].bits)
+                    b = EagerEvaluation._to_signed(b, expr.operands[1].bits)
+                results = {
+                    "CmpEQ": a == b,
+                    "CmpNE": a != b,
+                    "CmpLT": a < b,
+                    "CmpLE": a <= b,
+                    "CmpGT": a > b,
+                    "CmpGE": a >= b,
+                }
+                return Const(expr.idx, None, 1 if results[expr.op] else 0, 1, **expr.tags)
         return None
+
+    @staticmethod
+    def _to_signed(value: int, bits: int) -> int:
+        value &= (1 << bits) - 1
+        if value >> (bits - 1):
+            return value - (1 << bits)
+        return value
 
     @staticmethod
     def _optimize_unaryop(expr: UnaryOp):
         if expr.op == "Neg" and isinstance(expr.operand, Const):
+            # arithmetic negation
             const_a = expr.operand.value
             mask = (2**expr.bits) - 1
-            new_expr = Const(expr.idx, None, (~const_a) & mask, expr.bits, **expr.tags)
+            new_expr = Const(expr.idx, None, (-const_a) & mask, expr.bits, **expr.tags)
             return new_expr
+
+        if expr.op == "BitwiseNeg" and isinstance(expr.operand, Const):
+            mask = (1 << expr.bits) - 1
+            return Const(expr.idx, None, (~expr.operand.value) & mask, expr.bits, **expr.tags)
+
+        if expr.op == "Not" and isinstance(expr.operand, Const):
+            # logical not
+            return Const(expr.idx, None, 1 if expr.operand.value == 0 else 0, expr.bits, **expr.tags)
 
         return None
 
     @staticmethod
     def _optimize_convert(expr: Convert):
         if isinstance(expr.operand, Const):
+            v = expr.operand.value & ((1 << expr.from_bits) - 1)
             if expr.from_bits > expr.to_bits:
                 # truncation
                 mask = (1 << expr.to_bits) - 1
-                v = expr.operand.value & mask
+                return Const(expr.idx, expr.operand.variable, v & mask, expr.to_bits, **expr.operand.tags)
+            if expr.from_bits < expr.to_bits:
+                # widening: sign- or zero-extend
+                if expr.is_signed and (v >> (expr.from_bits - 1)) & 1:
+                    v |= ((1 << expr.to_bits) - 1) ^ ((1 << expr.from_bits) - 1)
                 return Const(expr.idx, expr.operand.variable, v, expr.to_bits, **expr.operand.tags)
+            # from_bits == to_bits: identity
+            return Const(expr.idx, expr.operand.variable, v, expr.to_bits, **expr.operand.tags)
         return None
