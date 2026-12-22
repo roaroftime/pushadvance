@@ -1,91 +1,280 @@
 # VM condition recovery — fork notes
 
-This fork adds decompiler peephole passes that recover source-level branch
-conditions from the arithmetic that VMProtect and Themida emit when they
-virtualize a comparison. Upstream Pushan recovers the control-flow graph
-correctly, but a condition like `input == 5` comes out as a ~1500-character
-expression of VEX flag-helper calls, masks, shifts and XORs. These passes fold
-that back to a readable predicate.
+Upstream Pushan recovers the control-flow graph of a virtualized function
+correctly, but the *conditions* on its branches come out as the arithmetic the
+virtual machine used to compute them: a ~1500-character expression of VEX
+flag-helper calls, masks, shifts and XORs for a one-statement `if`, and — for
+VMProtect loops — a hundred lines of VM-stack statements feeding an encrypted
+handler-address comparison. This fork recovers the source-level condition.
+
+| sample | obfuscator / VM | upstream | this fork |
+| --- | --- | --- | --- |
+| just_if_vmp | VMProtect | ~1500-char flag blob | `if ((int)v0 - 5)`  (`v0 != 5`) |
+| just_if_ultra_vmp | VMProtect "ultra" | ~1500-char flag blob | `if (*((int *)&v18) - 5)` |
+| just_if_themida | Themida Fish | flag blob | `if (v0 == 5)` |
+| just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
+| just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 == 5)` |
+| loop_themida | Themida Fish | flag blob | `for (v0 = 0; v0 < 5; …)` |
+| loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 20 lines, `for (v3 = 0; v3 < 5; v3 = v1)` |
+| loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | `for (v6 = 0; v6 < 5; v6 = v3)` |
+| hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 38 lines, `for (v1 = 0; table[v1]; v1 = v0) { …; if (v7) {…} }` |
+
+Each matches the original source (`if (input == 5) … else …`,
+`for (i = 0; i < 5; i++) k = k + 1;`). `loop_vmp` in full:
+
+```c
+    v2 = 0;
+    for (v3 = 0; v3 < 5; v3 = v1)
+    {
+        v0 = v2 + 1;
+        v2 = v0;
+        v1 = v3 + 1;
+    }
+    printf(&g_14001ad08, v2);
+```
+
+`hunatcha_vmp` is the `InfectDrives()` routine of a worm, protected with
+VMProtect. Its source is
+
+```c
+for (i = 0; Inf_Drives[i]; i++) {
+    memset(NewFile, 0, sizeof(NewFile)); memset(Autorun, 0, sizeof(Autorun)); memset(InfFile, 0, sizeof(InfFile));
+    strcpy(NewFile, Inf_Drives[i]);      strcpy(Autorun, Inf_Drives[i]);
+    strcat(NewFile, "\\allow.exe");    strcat(Autorun, "\\autorun.inf");
+    if (CopyFile(IFile, NewFile, FALSE)) {
+        sprintf(InfFile, "[autorun]…");
+        SetFileAttributes(NewFile, …);   SetFileAttributes(Autorun, …);
+    }
+}
+```
+
+and the fork's output for the virtualized binary is
+
+```c
+    for (v1 = 0; *((int *)((char *)&g_405000 + 0x4 * v1)); v1 = v0)
+    {
+        memset(&v5, NULL, 0x100);
+        memset(&v4, NULL, 0x100);
+        memset(&v2, NULL, 0x100);
+        strcpy(&v5, *((int *)((char *)&g_405000 + 0x4 * v1)));
+        strcpy(&v4, *((int *)((char *)&g_405000 + 0x4 * v1)));
+        strcat(&v5, &g_403434);
+        strcat(&v4, &g_403440);
+        v7 = CopyFileA(&v3, &v5, 0);
+        if (v7)
+        {
+            sprintf(&v2, &g_403450);
+            SetFileAttributesA(&v5, 8194);
+            SetFileAttributesA(&v4, 8194);
+        }
+        v0 = v1 + 1;
+    }
+```
+
+Everything here is sound by construction: a pass rewrites only what it can
+prove equivalent and otherwise leaves the code alone. Binary-free tests live in
+`pushan/angr/tests/` (run them with `tools/dev.sh test`).
+
+## The pieces
 
 All passes are in
-`pushan/angr/angr/analyses/decompiler/peephole_optimizations/` and auto-register
-via that package's `__init__.py`. Each is sound by construction: it rewrites
-only patterns it can prove equivalent and returns `None` otherwise, so it can
-never introduce a wrong simplification. Binary-free regression tests live in
-`pushan/angr/tests/`.
+`pushan/angr/angr/analyses/decompiler/peephole_optimizations/` and register
+themselves through that package's `__init__.py`.
 
-## The passes
+### 1. `vm_condition_evaluation.py` + `_block_eval.py` — block evaluator
 
-1. **`flag_condition_recovery.py` — `FlagConditionRecovery`**
-   Recognizes a single condition-flag bit extracted from
-   `amd64g_calculate_rflags_all` / `x86g_calculate_eflags_all` and rewrites it
-   to the comparison it represents (ZF→`a == b`, CF→`a <u b`, SF→sign, over
-   LOGIC/SUB/ADD/INC/DEC, and ADC/SBB with zero carry-in; COPY for raw flags).
-   Three shapes:
-   - value form: `(E & (1<<k)) >> k`, `(E >> k) & 1`, `E & 1`
-   - boolean form: `Cmp[EQ|NE](E & (1<<k), 0)`  (Themida)
-   - signed-compare form: `Cmp[EQ|NE](SF-bit, OF-bit)` of the same `SUB(a,b)`
-     → `a <s b` / `a >=s b` (the `jl`/`jge` flag identity; no OF model needed).
-   Bit resolution walks And/Or/Xor/Not/Shl/Shr/Convert down to the helper
-   call(s); mask ANDs drop decoy terms whose mask does not cover the target
-   bit — exactly the VMProtect trick of pairing the real flag with an opaque
-   second helper call.
+The general mechanism, and the one that handles the loop samples.
 
-2. **`masked_select_to_ite.py` — `MaskedSelectToITE`**
-   Rewrites the branchless select `(mask & A) | (~mask & B)` to `ITE(cond, A, B)`
-   when `mask` is provably a boolean mask (0 or all-ones), including the
-   VMProtect `mask = (b - 1)` idiom and sign-extended booleans.
+A virtualized `i < 5` is not one expression. VMProtect computes `~(~i + 5)`,
+captures the flags of both steps with `calculate_rflags_all`, merges the two
+flag words with NOR gates, isolates SF and OF with more NOR gates, takes the
+flags *of those*, combines the resulting ZF bits into an XOR, turns that bit
+into an all-ones/all-zero mask, uses the mask to choose between two encrypted
+handler addresses, decrypts the chosen one and compares it with a constant —
+about sixty statements over overlapping, misaligned VM-stack slots.
 
-3. **`ite_hoist.py` — `ITEHoisting`**
-   Pulls an `ITE` toward the root through Load / Convert / unary ops and through
-   binary ops whose other operand is a constant (or a same-condition ITE),
-   duplicating only constants. Once the select reaches the comparison, each
-   branch is constant (the VM key tables are initialized data, so Load folds),
-   and the pass collapses `ITE(c, 1, 0)→c`, `ITE(c, 0, 1)→!c`, `ITE(c, k, k)→k`
-   (guarded on a 1-bit condition).
+`BlockEvaluator` executes the statements of the block in order over an abstract
+domain in which every **bit** of every value is
 
-4. **`eager_eval.py` — `EagerEvaluation` (extended)**
-   Added constant folding for comparison ops (signed-aware), `BitwiseNeg`,
-   logical `Not`, and widening `Convert` (sign/zero extension); fixed `Neg` to
-   be arithmetic negation (was bitwise `~`); removed two
-   `import ipdb; ipdb.set_trace()` debug statements that would hang a headless
-   run.
+* a known constant,
+* a boolean function — a truth table — of at most four *atoms*, where an atom
+  is an elementary comparison (`a == b`, `a <u b`, `a <s b`, `(a - b) <s 0`)
+  over values still readable at the branch, or
+* unknown.
 
-## Pipeline, by example (`samples/just_if_vmp`)
+Bitwise operations act per bit. Arithmetic, comparisons, rotates and loads from
+read-only memory whose operands depend on only a few atoms are evaluated
+exhaustively, once per truth assignment ("n-point evaluation") — which is how
+the mask-select, the table lookup and the address decryption are followed
+without any pattern for them. Flag helper calls introduce the atoms; a helper
+whose operands are themselves known up to a few atoms (flags of flags) is
+simply evaluated. Memory is modelled per byte at constant stack offsets, so
+partially overlapping stores and reads at odd offsets work.
+
+Truth tables are canonical, so the NOR/XOR plumbing cancels by itself: the
+overflow flag is represented as `NEG ^ SLT`, hence `SF ^ OF` *is* the atom
+`a <s b`, and `ZF | (SF ^ OF)` is recognized as `a <=s b` by matching the table
+against a catalog of single comparisons on the assignments that can actually
+occur (`a == b` excludes `a < b`, and so on; the feasible set is checked
+exhaustively in the tests).
+
+`VMConditionEvaluation` runs the evaluator on a block ending in a conditional
+jump and replaces the condition when the result is smaller. Once the condition
+no longer reads the VM scratch slots, the decompiler's own dead-store
+elimination removes the sixty statements.
+
+**Snapshots.** The recovered comparison has to be evaluated at the jump, but
+its operands were read earlier. Usually they are still there (a local, a
+register the VM does not touch). When one is not — it was overwritten, or it
+was read through a pointer and something has been stored since, which is
+always the case in VM code — `VMConditionSnapshot` saves it: it inserts
+`tN = <read>` in front of the statement that performed the read and compares
+`tN`. The inserted expression is the very expression object the block evaluated
+at that point, so the temporary holds exactly the value read, with no aliasing
+assumption at all; whether `tN` is later folded back into `*p == 5` is then the
+decompiler's ordinary propagation decision. This is what makes `if (*p == 5)`,
+`while (s[i])` or `if (f() != 0)` recoverable when the VM clobbers the operand's
+home before branching. At most four snapshots are taken per condition.
+
+Soundness rules of the evaluator:
+
+* A store through a pointer that is not a constant stack offset, a guarded
+  store, or a store with unexpected endianness discards everything known about
+  memory. A call, a dirty statement, or an expression containing a call
+  discards the whole state.
+* An atom refers to registers, temporaries and stack slots as they were when
+  read. Before an atom may appear in a recovered condition, each of them is
+  checked not to have been written between that read and the branch.
+* A value read through a pointer is taken to be changed by *any* later store
+  (and is then snapshotted, see above). The one exception is the usual
+  decompiler assumption for static data: a load whose address is an address
+  inside the binary image plus an offset (`table[i]`, a global) is not
+  considered overwritten by stores to constant offsets of the function's own
+  stack frame, so `while (table[i] != 0)` needs no temporary. It is still
+  invalidated by stores through pointers, guarded stores and calls.
+* Anything not modelled evaluates to "unknown".
+
+Two checks back this up (`tests/test_block_eval.py`): `concrete_flags` is
+compared with angr's own implementation of the VEX helpers for every modelled
+`cc_op` of both guests, and a differential fuzzer builds random blocks
+(overlapping slots, copies, flag helpers, calls, pointer stores that really
+alias the slots or the globals, guarded stores), runs them in a small concrete
+interpreter from random states, and requires every recovered condition — with
+and without snapshot statements inserted — to agree with the original. The last long run was 60,000 programs / 578,000 comparisons without a
+mismatch (an earlier one caught a real bug in the snapshot code);
+`BLOCK_EVAL_FUZZ_PROGRAMS` / `BLOCK_EVAL_FUZZ_SEED` control it.
+
+### 2. `flag_condition_recovery.py` — `FlagConditionRecovery`
+
+Expression-level recovery of a single flag bit extracted from
+`amd64g_calculate_rflags_all` / `x86g_calculate_eflags_all`
+(ZF→`a == b`, CF→`a <u b`, SF→sign, over LOGIC/SUB/ADD/INC/DEC, ADC/SBB with
+zero carry-in, COPY), in three shapes:
+
+* value form: `(E & (1<<k)) >> k`, `(E >> k) & 1`, `E & 1`
+* boolean form: `Cmp[EQ|NE](E & (1<<k), 0)`  (Themida)
+* signed-compare form: `Cmp[EQ|NE](SF-bit, OF-bit)` of one `SUB(a, b)`
+
+Bit resolution walks And/Or/Xor/Not/Shl/Shr/Convert down to the helper call(s)
+and drops terms a mask excludes. It also follows a read of a stack slot,
+register or temporary back to its definition **inside the same block** (the
+"ultra" VMProtect keeps the flags word in a VM slot and re-reads it for every
+use), under the same safety conditions as above: nothing in between may
+overwrite the slot or any input of the forwarded value, and calls, dirty
+statements, guarded stores and stores through unknown pointers stop the search.
+Unlike pass 1 this works on any expression, not just branch conditions.
+
+### 3. `masked_select_to_ite.py`, `ite_hoist.py`
+
+`(mask & A) | (~mask & B)` → `ITE(cond, A, B)` when `mask` is provably 0 or
+all-ones; then the `ITE` is pulled up through Load / Convert / unary ops and
+binary ops with a constant, and `ITE(c, 1, 0)` → `c`. This is the syntactic
+route by which the single-expression `just_if_*` conditions collapse.
+
+### 4. `eager_eval.py` (extended)
+
+Constant folding for comparisons (signed-aware), `BitwiseNeg`, logical `Not`
+and widening `Convert`; `Neg` fixed to be arithmetic negation (was bitwise
+`~`); two `import ipdb; ipdb.set_trace()` statements that hang a headless run
+removed.
+
+## Fixes to upstream behaviour found on the way
+
+* **Propagator inlined loads past the store that overwrites them**
+  (`analyses/propagator/stack_load_staleness.py`, `engine_ail.py`). Early in
+  the pipeline a VM stack pointer is still an ordinary register, so in
+
+  ```
+  t343 = ~Load(r10 + 0x8c) & ~Load(r10 + 0x90)
+  STORE(r10 + 0x90) = …
+  flags = rflags(LOGICL, t343)
+  ```
+
+  the existing staleness check — which only understands addresses already
+  resolved to stack offsets — saw no stack load and no stack store, and `t343`
+  was inlined into the third statement, where `Load(r10 + 0x90)` reads the new
+  value. The decompiled flag operand in `*_ultra_vmp` was therefore wrong
+  (`(x - 5) | ~(x - 5)`, i.e. always -1). The check now also compares
+  base-relative loads with stores through the same base, with stores to
+  resolved stack addresses when the propagator knows the base's stack offset,
+  and treats a base it cannot place as possibly overlapping (the temporary just
+  survives until a later pass that can tell). It also looks inside flag-helper
+  calls and `ITE`s when collecting loads.
+* **Structuring depended on graph insertion order**
+  (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
+  insertion order, and the simplification passes replace blocks in whatever
+  order they happen to change. With *identical* final blocks, `just_if_vmp`
+  came out as `if (c) A; else B;` or as `if (c) { A; goto L; } B; L:` depending
+  on which successor of the branch had been re-inserted last. The graph is now
+  rebuilt in address order before region identification, so the pseudocode is a
+  function of the code alone. (For two Themida samples this swaps which arm is
+  printed first: `if (v0 != 5) Wrong else Correct` instead of
+  `if (v0 == 5) Correct else Wrong`.)
+* **x86 `cc_op` numbering.** x86 has three widths per operation family, amd64
+  four, so the same `cc_op` constant means different things to the two
+  helpers. Decoding is now per helper. The larger samples are 32-bit, where
+  `0xf` is `LOGICL`, not amd64's `SBBL`.
+* **Bits the helper never sets.** `calculate_*flags_all` returns only
+  O|S|Z|A|C|P (also for `COPY`); other bits are constant zero and are no longer
+  turned into a predicate over the raw operand.
+
+## Working on it
+
+`tools/dev.sh` runs things in the `pushan-artifact` image with this checkout's
+sources mounted over the installed angr, so no image rebuild is needed:
 
 ```
-raw:   if (… ~((*((int*)(-1 + ((64 & ~(-2070 & rflags(LOGICL,v0-5) | 2069 & rflags(ADDL,~v0,5))) >> 6) & &g0 | …)) ^ …) == K)
-(1):   flag bit  ->  (v0 - 5) != 0                     ; decoy rflags(ADDL,…) dropped
-(2):   select    ->  (v0 == 5) ? &g0 : &g1
-(3):   hoist+fold ->  ITE((v0==5), K==c_true, K==c_false) -> if ((int)v0 - 5)   ; i.e. v0 != 5
+tools/dev.sh test                    # unit tests
+tools/dev.sh replay loop_vmp         # decompile only, ~1 minute
+tools/dev.sh run loop_vmp            # full pipeline (10–25 minutes for the small samples)
 ```
 
-## Verified results
-
-| sample | obfuscator / VM | recovered condition |
-| --- | --- | --- |
-| just_if_vmp | VMProtect | `if ((int)v0 - 5)`  (`v0 != 5`) |
-| just_if_themida | Themida Fish | `if (v0 == 5)` |
-| just_if_tiger_themida | Themida Tiger | `if (v0 != 5)` |
-| just_if_dolphin_themida | Themida Dolphin | `if (v0 == 5)` |
-| loop_themida | Themida Fish | `for (v0 = 0; v0 < 5; …)`  (signed, from SF/OF) |
-| loop_vmp | VMProtect | unchanged (no regression) |
-
-Each matches the original `if (input == 5) … else …` source. All rewrites are
-semantics-preserving identities; truth values are unchanged from upstream.
+A full run spends nearly all its time recovering the control-flow graph and
+writes the decompiler's input to `decompiled_dump.json.gz`;
+`tools/replay_decompile.py` reloads that and runs only the decompiler. For the
+VMProtect samples the replay output is identical to the pipeline's; for the
+Themida samples it differs in one line, because the replay does not install
+the hooks of the sample's `script.py` and so sees `scanf` with one argument
+instead of two. The passes add no measurable time (62 s with, 62 s without, on
+`loop_ultra_vmp`).
 
 ## Known frontier
 
-`*_ultra_vmp` samples do not collapse yet. There the real flag
-`rflags(LOGICL, v0-5)` is stored to a stack slot and read many times in the
-condition, so the decompiler keeps it as a common-subexpression variable rather
-than inlining it (inlining would duplicate the helper call ~8x), and
-`FlagConditionRecovery` cannot see through the variable to the helper. The
-condition is otherwise the same shape as `just_if_vmp`. Finishing it needs
-store-to-load forwarding of the flag value into the condition before flag
-recovery runs.
-
-The signed-compare path currently handles the pure `SF`/`OF` pair (`<`, `>=`).
-The `<=` / `>` forms additionally OR in `ZF` (`jle` = `ZF | (SF!=OF)`,
-`jg` = `!ZF & (SF==OF)`), and the unsigned `<=` / `>` forms OR `CF` with `ZF`;
-those combined shapes are not recognized yet.
+* Leftover flag-word spills in `just_if_ultra_vmp`
+  (`v10 = -2070 & v2 | 2069 & rflags(…)`, `v28 = v10 >> 21 & 1`): they feed the
+  VM's exit sequence, not the branch, and are provably constant bits of a flags
+  word — a candidate for the evaluator applied to stores, not only jumps.
+* Opaque predicates: the evaluator already detects conditions that are constant
+  along the block; the pass currently leaves them alone.
+* Reads spanning two adjacent stores (`v0 = v5; v1 = 0; v2 = *(long long *)&v0`
+  in `loop_ultra_vmp`) are evaluated correctly but not rewritten.
+* Parity and auxiliary-carry flags, shift/rotate/multiply `cc_op`s are not
+  modelled (they evaluate to unknown).
+* The structurer's sensitivity to successor order is worked around by fixing
+  the order, not fixed: one orientation of a plain diamond still yields a
+  `goto`.
+* The upstream sources still contain about eighty live `ipdb.set_trace()`
+  breakpoints on "unexpected" paths; headless, each of them aborts the run.
+* The larger samples (`huffman`, `netsky1`, `curl`, …) have not been re-run on
+  this fork yet; they take hours each.
+* EazFuscator (.NET IL virtualization) needs a different front end entirely.
