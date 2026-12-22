@@ -1,0 +1,808 @@
+"""Tests for the block-local abstract evaluator (_block_eval) and the
+VMConditionEvaluation pass built on it.
+
+Binary-free.  Besides shape tests taken from the VMProtect samples, this file
+contains the two checks the soundness of the pass rests on:
+
+* ``concrete_flags`` is compared against angr's own implementation of the VEX
+  flag helpers on random inputs, and
+* a differential fuzzer builds random blocks (overlapping stack slots, copies,
+  flag helpers, calls, stores through pointers, guarded stores), runs them in a
+  small concrete interpreter from random initial states, and checks that every
+  condition the evaluator recovers has the same truth value as the original.
+
+Run standalone (inside the pushan container):
+    /opt/pushan/bin/python pushan/angr/tests/test_block_eval.py
+"""
+import os
+import random
+
+from ailment import Block
+from ailment.expression import (
+    BinaryOp, UnaryOp, Convert, Const, Tmp, DirtyExpression, VEXCCallExpression,
+    Load, Register, StackBaseOffset, ITE,
+)
+from ailment.statement import Assignment, Store, Call, ConditionalJump, Label
+from angr.analyses.decompiler.peephole_optimizations import _block_eval as be
+from angr.analyses.decompiler.peephole_optimizations._block_eval import (
+    BlockEvaluator, concrete_flags, decode_cc_op, ZERO, ONE, b_and, b_or, b_xor, b_not,
+)
+from angr.analyses.decompiler.peephole_optimizations.vm_condition_evaluation import VMConditionEvaluation
+
+TAGS = {"ins_addr": 0x1000}
+PASS = VMConditionEvaluation(None, None)
+
+ADDL, SUBL, LOGICL, LOGICQ, SUBQ = 3, 7, 0x13, 0x14, 8
+
+
+def c(v, bits=64):
+    return Const(None, None, v & ((1 << bits) - 1), bits)
+
+
+def slot(off, size=8):
+    return Load(None, StackBaseOffset(None, 64, off), size, "Iend_LE")
+
+
+def store(off, data, size=None, **kw):
+    return Store(None, StackBaseOffset(None, 64, off), data, data.bits // 8 if size is None else size, "Iend_LE", **kw)
+
+
+def reg(off, bits=64):
+    return Register(None, None, off, bits)
+
+
+def tmp(i, bits=64):
+    return Tmp(None, None, i, bits)
+
+
+def binop(op, a, b, signed=False, **kw):
+    return BinaryOp(None, op, [a, b], signed, **kw, **TAGS)
+
+
+def bnot(a):
+    return UnaryOp(None, "BitwiseNeg", a, **TAGS)
+
+
+def conv(a, to, signed=False):
+    return Convert(None, a.bits, to, signed, a, **TAGS)
+
+
+def rflags(cc_op, dep1, dep2=None, ndep=None, name="amd64g_calculate_rflags_all", bits=64):
+    ops = [c(cc_op, bits), dep1, c(0, bits) if dep2 is None else dep2, c(0, bits) if ndep is None else ndep]
+    return DirtyExpression(None, VEXCCallExpression(None, name, ops, bits=bits), bits=bits)
+
+
+def cjump(cond):
+    return ConditionalJump(None, cond, c(0x2000), c(0x3000), **TAGS)
+
+
+def recover(stmts, cond, read_ro=None, is_static_addr=None):
+    """Run the evaluator on ``stmts`` followed by a jump on ``cond``; return
+    the recovered condition expression (or None)."""
+    blk = Block(0x1000, 0, statements=list(stmts) + [cjump(cond)])
+    ev = BlockEvaluator(blk, len(stmts), read_ro=read_ro, is_static_addr=is_static_addr)
+    bit = ev.evaluate_bool(cond)
+    return ev.to_expr(bit, TAGS)
+
+
+# ---------------------------------------------------------------------------
+# boolean-function algebra
+# ---------------------------------------------------------------------------
+def test_boolfn_algebra():
+    a, b = ((0,), 0b10), ((1,), 0b10)
+    assert b_xor(a, a) == ZERO and b_and(a, b_not(a)) == ZERO and b_or(a, b_not(a)) == ONE
+    assert b_xor(a, b_xor(a, b)) == b          # x ^ (x ^ y) == y, and x is dropped
+    assert b_and(a, None) is None and b_and(ZERO, None) == ZERO and b_or(ONE, None) == ONE
+    assert b_xor(a, None) is None and b_not(None) is None
+    assert b_or(b_and(a, b), b_and(a, b_not(b))) == a
+    many = ZERO
+    for i in range(be.MAX_VARS + 1):
+        many = b_xor(many, ((i,), 0b10))
+    assert many is None                        # too many atoms -> unknown, not wrong
+
+
+# ---------------------------------------------------------------------------
+# flag semantics
+# ---------------------------------------------------------------------------
+def test_decode_cc_op_per_guest():
+    assert decode_cc_op(7, "amd64") == ("SUB", 32) and decode_cc_op(6, "x86") == ("SUB", 32)
+    assert decode_cc_op(6, "amd64") == ("SUB", 16) and decode_cc_op(15, "x86") == ("LOGIC", 32)
+    assert decode_cc_op(0x14, "amd64") == ("LOGIC", 64) and decode_cc_op(29, "amd64") is None
+    assert decode_cc_op(22, "x86") is None and decode_cc_op(-1, "amd64") is None
+
+
+def test_concrete_flags_match_angr_reference():
+    import claripy
+    from angr.engines.vex.claripy import ccall
+
+    rnd = random.Random(1234)
+    interesting = [0, 1, 2, 5, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
+                   0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF]
+    checked = 0
+    for guest, platform, nbits, top in (("amd64", "AMD64", 64, 28), ("x86", "X86", 32, 21)):
+        for cc_op in range(0, top + 1):
+            family, width = decode_cc_op(cc_op, guest)
+            for _ in range(60):
+                d1 = rnd.choice(interesting) if rnd.random() < 0.5 else rnd.getrandbits(64)
+                d2 = rnd.choice(interesting) if rnd.random() < 0.5 else rnd.getrandbits(64)
+                nd = rnd.getrandbits(1) if rnd.random() < 0.7 else rnd.getrandbits(64)
+                d1 &= (1 << nbits) - 1
+                d2 &= (1 << nbits) - 1
+                nd &= (1 << nbits) - 1
+                ref = ccall.pc_calculate_rdata_all(
+                    None, cc_op, claripy.BVV(d1, nbits), claripy.BVV(d2, nbits), claripy.BVV(nd, nbits),
+                    platform=platform)
+                assert ref.op == "BVV", ref
+                mine = concrete_flags(family, width, d1, d2, nd)
+                assert mine == ref.args[0], (guest, cc_op, family, width, hex(d1), hex(d2), hex(nd),
+                                             hex(mine), hex(ref.args[0]))
+                checked += 1
+    assert checked > 2000
+
+
+def _flag(word, k):
+    return (word >> k) & 1
+
+
+def test_vmp_sub_identities_exhaustive_8bit():
+    # a - b computed as ~(~a + b): carry/overflow of the ADD are borrow/overflow
+    # of the SUB; and the atom algebra OF == NEG ^ SLT, SLT == SF ^ OF.
+    for a in range(256):
+        for b in range(256):
+            sub = concrete_flags("SUB", 8, a, b, 0)
+            add = concrete_flags("ADD", 8, a ^ 0xFF, b, 0)
+            assert _flag(add, 0) == _flag(sub, 0) == int(a < b)
+            assert _flag(add, 11) == _flag(sub, 11)
+            sa, sb = a - 256 if a & 0x80 else a, b - 256 if b & 0x80 else b
+            neg = ((a - b) >> 7) & 1
+            assert _flag(sub, 7) == neg and _flag(sub, 6) == int(a == b)
+            assert _flag(sub, 11) == neg ^ int(sa < sb)
+            logic = concrete_flags("LOGIC", 8, (a - b) & 0xFF, 0, 0)
+            assert _flag(logic, 6) == int(a == b) and _flag(logic, 7) == neg
+
+
+def test_feasible_set_covers_reality():
+    # The catalog may treat infeasible (EQ, ULT, SLT, NEG) combinations as
+    # don't-cares, so every combination that can really occur must be feasible.
+    seen = set()
+    for a in range(256):
+        for b in range(256):
+            sa, sb = a - 256 if a & 0x80 else a, b - 256 if b & 0x80 else b
+            seen.add((int(a == b), int(a < b), int(sa < sb), ((a - b) >> 7) & 1))
+    feasible = {(j & 1, (j >> 1) & 1, (j >> 2) & 1, (j >> 3) & 1) for j in be._FEASIBLE}
+    assert seen <= feasible, seen - feasible
+    assert seen == feasible  # and the care set is exact, so nothing is left on the table
+
+
+# ---------------------------------------------------------------------------
+# shapes
+# ---------------------------------------------------------------------------
+I32 = slot(-244, 4)   # the loop counter / input, a live-in 32-bit stack variable
+
+
+def _bit(word, k):
+    """(word >> k) & 1 as a 64-bit value"""
+    return binop("And", binop("Shr", word, c(k, 8)), c(1))
+
+
+def _nz(x):
+    return binop("CmpNE", x, c(0, x.bits), bits=1)
+
+
+def test_direct_flag_bits():
+    sub = rflags(SUBL, conv(I32, 64), c(5))
+    s = str(recover([], _nz(_bit(sub, 6))))
+    assert "==" in s and "0x5<32>" in s and "rflags" not in s
+    out = recover([], _nz(_bit(sub, 0)))
+    assert out.op == "CmpLT" and not out.signed
+    # SF ^ OF  ->  signed less-than
+    out = recover([], _nz(binop("Xor", _bit(sub, 7), _bit(sub, 11))))
+    assert out.op == "CmpLT" and out.signed and "rflags" not in str(out)
+    # ZF | (SF ^ OF)  ->  signed <=
+    out = recover([], _nz(binop("Or", _bit(sub, 6), binop("Xor", _bit(sub, 7), _bit(sub, 11)))))
+    assert out.op == "CmpLE" and out.signed
+    # !ZF & !(SF ^ OF)  ->  signed >
+    le = binop("Or", _bit(sub, 6), binop("Xor", _bit(sub, 7), _bit(sub, 11)))
+    out = recover([], binop("CmpEQ", le, c(0), bits=1))
+    assert out.op == "CmpGT" and out.signed
+    # CF | ZF -> unsigned <= ; !(CF | ZF) -> unsigned >
+    be_ = binop("Or", _bit(sub, 0), _bit(sub, 6))
+    out = recover([], _nz(be_))
+    assert out.op == "CmpLE" and not out.signed
+    out = recover([], binop("CmpEQ", be_, c(0), bits=1))
+    assert out.op == "CmpGT" and not out.signed
+    # bits the helper never sets are zero; parity is not modelled
+    assert recover([], _nz(_bit(sub, 21))).value == 0
+    assert recover([], _nz(_bit(sub, 2))) is None
+
+
+def test_condition_helper():
+    def cond(code):
+        ops = [c(code), c(SUBL), conv(I32, 64), c(5), c(0)]
+        return DirtyExpression(None, VEXCCallExpression(None, "amd64g_calculate_condition", ops, bits=64), bits=64)
+    expect = {4: ("CmpEQ", False), 5: ("CmpNE", False), 2: ("CmpLT", False), 3: ("CmpGE", False),
+              6: ("CmpLE", False), 7: ("CmpGT", False), 12: ("CmpLT", True), 13: ("CmpGE", True),
+              14: ("CmpLE", True), 15: ("CmpGT", True)}
+    for code, (op, signed) in expect.items():
+        out = recover([], _nz(cond(code)))
+        assert out.op == op and bool(out.signed) == signed, (code, out)
+
+
+def _vmp_sub_flags(stmts_out, x_slot=-244):
+    """Emit the VMProtect idiom for flags(x - 5) on the VM stack and return the
+    expression reading the merged flags word (slot -320, 8 bytes)."""
+    s = stmts_out
+    s.append(store(-320, slot(x_slot, 4)))                                   # push x
+    s.append(store(-320, bnot(slot(-320, 4))))                               # ~x
+    s.append(store(-316, binop("Add", slot(-320, 4), c(5, 32))))             # ~x + 5
+    s.append(store(-340, rflags(ADDL, conv(slot(-320, 4), 64), c(5))))       # flags of the add
+    s.append(Assignment(None, tmp(587), slot(-340)))
+    s.append(Assignment(None, tmp(700), conv(binop("And", bnot(slot(-316, 4)), bnot(slot(-316, 4))), 64)))
+    s.append(store(-340, rflags(LOGICL, tmp(700))))                          # flags of ~(~x+5)
+    s.append(Assignment(None, tmp(169), slot(-340)))
+    # NOR-gate merge: (0x815 & t587) + (~0x815 & t169)
+    s.append(store(-320, tmp(587)))
+    s.append(store(-328, tmp(587)))
+    s.append(store(-320, binop("And", bnot(slot(-328)), bnot(slot(-320)))))  # ~t587
+    s.append(store(-320, binop("And", c(0x815), bnot(slot(-320)))))          # 0x815 & t587
+    s.append(store(-328, tmp(169)))
+    s.append(store(-336, tmp(169)))
+    s.append(store(-328, binop("Or", bnot(slot(-336)), bnot(slot(-328)))))   # ~t169
+    s.append(store(-328, binop("And", c(~0x815), bnot(slot(-328)))))         # ~0x815 & t169
+    s.append(store(-320, binop("Add", slot(-328), slot(-320))))
+    return slot(-320)
+
+
+def test_vmp_sub_idiom_recovers_all_compares():
+    stmts = []
+    flags = _vmp_sub_flags(stmts)
+    out = recover(stmts, _nz(_bit(flags, 6)))
+    assert out.op == "CmpEQ" and "0x5<32>" in str(out) and "stack_base-244" in str(out)
+    out = recover(stmts, _nz(_bit(flags, 0)))
+    assert out.op == "CmpLT" and not out.signed
+    out = recover(stmts, _nz(binop("Xor", _bit(flags, 7), _bit(flags, 11))))
+    assert out.op == "CmpLT" and out.signed
+    out = recover(stmts, binop("CmpEQ", binop("Xor", _bit(flags, 7), _bit(flags, 11)), c(0), bits=1))
+    assert out.op == "CmpGE" and out.signed
+    out = recover(stmts, _nz(binop("Or", _bit(flags, 6), binop("Xor", _bit(flags, 7), _bit(flags, 11)))))
+    assert out.op == "CmpLE" and out.signed
+    for o in (out,):
+        assert "rflags" not in str(o) and "t587" not in str(o)
+
+
+def _rol32(v, n):
+    v &= 0xFFFFFFFF
+    return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def test_vmp_flags_of_flags_and_handler_select():
+    # The rest of the loop_vmp dance: isolate SF and OF, take the flags *of
+    # those* ANDs, xor the two ZF bits, build a mask and select between two
+    # encrypted handler addresses that are then decrypted from read-only data.
+    stmts = []
+    flags = _vmp_sub_flags(stmts)
+    stmts.append(Assignment(None, tmp(927), flags))
+    stmts.append(store(-400, rflags(LOGICQ, binop("And", c(0x80), tmp(927)))))
+    stmts.append(Assignment(None, tmp(989), slot(-400)))
+    stmts.append(store(-400, rflags(LOGICQ, binop("And", c(0x800), tmp(927)))))
+    stmts.append(Assignment(None, tmp(726), slot(-400)))
+    # xor via NOR gates: nor(nor(a, b), and(a, b))
+    stmts.append(store(-408, binop("And", bnot(tmp(989)), bnot(tmp(726)))))          # nor
+    stmts.append(store(-416, binop("And", tmp(989), tmp(726))))                      # and
+    stmts.append(store(-424, binop("And", bnot(slot(-408)), bnot(slot(-416)))))      # xor
+    stmts.append(store(-424, binop("And", c(0x40), bnot(slot(-424)))))               # ZF of ~xor
+    stmts.append(store(-432, binop("Shr", slot(-424), c(6, 8))))
+    stmts.append(store(-432, binop("Add", c(-1), slot(-432))))                       # mask
+    A, B = 0x14001E57C, 0x14001E496
+    stmts.append(store(-440, binop("Add", binop("And", slot(-432), c(A)), binop("And", bnot(slot(-432)), c(B)))))
+    stmts.append(Assignment(None, tmp(1537), slot(-440)))
+    stmts.append(store(-472, tmp(1537)))
+    table = {A: 0x11111111, B: 0x22222222}
+
+    def read_ro(addr, size, endness):
+        return table.get(addr) if size == 4 else None
+
+    key = binop("Xor", Load(None, slot(-472), 4, "Iend_LE"), slot(-472, 4))
+    decrypted = binop("Add", binop("Rol", UnaryOp(None, "Neg", key, **TAGS), c(1, 8)), c(1, 32))
+    want = (_rol32(-(table[A] ^ A), 1) + 1) & 0xFFFFFFFF
+    cond = binop("CmpEQ", c(0x140042D6F + want), binop("Add", c(0x140042D6F), conv(decrypted, 64)), bits=1)
+    out = recover(stmts, cond, read_ro=read_ro)
+    assert out is not None, "condition not recovered"
+    s = str(out)
+    assert out.op in ("CmpLT", "CmpGE") and out.signed and "stack_base-244" in s and "0x5<32>" in s
+    assert "rflags" not in s and "Load(addr=Load" not in s
+    # without the read-only table the selector cannot be decided
+    assert recover(stmts, cond) is None
+    # ... and the pass performs the rewrite on the jump
+    blk = Block(0x1000, 0, statements=stmts + [cjump(cond)])
+
+    class _P(VMConditionEvaluation):
+        __slots__ = ()
+
+        def _read_ro(self, addr, size, endness):
+            return read_ro(addr, size, endness)
+
+    new = _P(object(), None).optimize(blk.statements[-1], stmt_idx=len(stmts), block=blk)
+    assert isinstance(new, ConditionalJump) and new.condition.likes(out)
+    assert new.true_target is blk.statements[-1].true_target
+
+
+def _is_x_eq_5(out):
+    return out is not None and getattr(out, "op", None) == "CmpEQ" and "0x5<32>" in str(out)         and "stack_base-244" in str(out)
+
+
+def _no_compare(out):
+    """Nothing was recovered, or only a re-statement of the raw bit test that
+    does not claim anything about the compared variable."""
+    return out is None or ("0x5<32>" not in str(out) and "stack_base-244" not in str(out))
+
+
+def test_input_overwritten_before_use_blocks_recovery():
+    stmts = []
+    flags = _vmp_sub_flags(stmts)
+    stmts.append(store(-500, flags))
+    cond = _nz(_bit(slot(-500), 6))
+    assert _is_x_eq_5(recover(stmts, cond))
+    # the compared variable changes after the flags were taken
+    assert recover(stmts + [store(-244, c(7, 32))], cond) is None
+    assert recover(stmts + [store(-242, c(7, 8), size=1)], cond) is None
+    # a call, a store through a pointer or a guarded store may change it too --
+    # and the flags slot with it
+    assert _no_compare(recover(stmts + [Call(None, c(0x140001762))], cond))
+    assert _no_compare(recover(stmts + [Store(None, reg(16), c(0), 8, "Iend_LE")], cond))
+    assert _no_compare(recover(stmts + [store(-600, c(0), guard=tmp(3, 1))], cond))
+    assert _no_compare(recover(stmts + [Assignment(None, reg(24), Call(None, c(0x1400), bits=64))], cond))
+    # an unrelated write is fine
+    assert _is_x_eq_5(recover(stmts + [store(-600, c(7)), Assignment(None, reg(24), c(1))], cond))
+
+
+def test_flag_slot_overwritten_or_clobbered():
+    stmts = []
+    flags = _vmp_sub_flags(stmts)
+    stmts.append(store(-500, flags))
+    cond = _nz(_bit(slot(-500), 6))
+    assert _no_compare(recover(stmts + [store(-500, reg(64))], cond))
+    assert recover(stmts + [store(-500, c(0xFF, 8), size=1)], cond).value == 1    # low byte replaced: bit 6 set
+    assert recover(stmts + [store(-500, reg(64, 8), size=1)], cond) is None       # ... by something unknown
+    assert _is_x_eq_5(recover(stmts + [store(-499, c(0, 8), size=1)], cond))      # another byte: ZF intact
+    assert recover(stmts + [store(-499, c(0xFF, 8), size=1)], _nz(_bit(slot(-500), 11))).value == 1
+
+
+def test_register_and_tmp_operands():
+    rcx = reg(24, 32)
+    flags = rflags(SUBL, conv(rcx, 64), conv(reg(32, 32), 64))
+    stmts = [Assignment(None, tmp(1), flags), store(-100, tmp(1))]
+    cond = _nz(_bit(slot(-100), 6))
+    out = recover(stmts, cond)
+    assert out.op == "CmpEQ" and "rflags" not in str(out)
+    assert recover(stmts + [Assignment(None, reg(24), c(9))], cond) is None          # rcx redefined
+    assert recover(stmts + [Assignment(None, reg(26, 8), c(9, 8))], cond) is None    # one byte of ecx
+    assert recover(stmts + [Assignment(None, reg(40), c(9))], cond) is not None      # unrelated register
+    # the flags temporary itself being reassigned
+    out = recover([Assignment(None, tmp(1), flags), Assignment(None, tmp(1), reg(64))], _nz(_bit(tmp(1), 6)))
+    assert out is None or out.op != "CmpEQ"
+
+
+def test_global_table_operand():
+    # while (table[i] != 0): the compared value is read from static data, then
+    # the VM shuffles its stack for a while before branching on the flags.
+    G = 0x405000
+
+    def is_static(addr):
+        return 0x400000 <= addr < 0x500000
+
+    idx = slot(-0x40c, 4)
+    entry = Load(None, binop("Add", c(G), conv(binop("Mul", idx, c(4, 32)), 64)), 4, "Iend_LE")
+    stmts = [
+        store(-320, entry),
+        store(-340, rflags(SUBL, conv(slot(-320, 4), 64), c(0))),
+        store(-320, c(0x1234, 32)),                       # VM stack traffic over the copy
+        store(-360, slot(-340)),
+        Assignment(None, tmp(5), slot(-360)),
+    ]
+    cond = _nz(_bit(tmp(5), 6))
+    out = recover(stmts, cond, is_static_addr=is_static)
+    assert out is not None and out.op == "CmpEQ" and "0x405000" in str(out) and "rflags" not in str(out)
+    # not known to be static data: any store might have changed it
+    assert _no_table(recover(stmts, cond))
+    assert _no_table(recover(stmts, cond, is_static_addr=lambda a: False))
+    # the index changes, a pointer store, a call: the table entry is no longer the one compared
+    assert _no_table(recover(stmts + [store(-0x40c, c(1, 32))], cond, is_static_addr=is_static))
+    assert _no_table(recover(stmts + [Store(None, reg(16), c(0), 8, "Iend_LE")], cond, is_static_addr=is_static))
+    assert _no_table(recover(stmts + [Call(None, c(0x140001762))], cond, is_static_addr=is_static))
+    assert _no_table(recover(stmts + [store(-600, c(0), guard=tmp(3, 1))], cond, is_static_addr=is_static))
+    # an address derived from a stack address is not static data, whatever constant is added
+    on_stack = Load(None, binop("Add", binop("Add", StackBaseOffset(None, 64, -64), c(G)),
+                                 conv(binop("Mul", idx, c(4, 32)), 64)), 4, "Iend_LE")
+    stmts2 = [store(-320, on_stack)] + stmts[1:]
+    assert _no_table(recover(stmts2, cond, is_static_addr=is_static))
+
+
+def _no_table(out):
+    return out is None or "0x405000" not in str(out)
+
+
+def test_plain_comparisons_become_atoms():
+    a, b = slot(-8, 4), slot(-16, 4)
+    stmts = [Assignment(None, tmp(1, 1), binop("CmpLT", a, b, True, bits=1)),
+             Assignment(None, tmp(2, 1), binop("CmpEQ", a, b, bits=1))]
+    out = recover(stmts, binop("Or", tmp(1, 1), tmp(2, 1)))
+    assert out.op == "CmpLE" and out.signed
+    out = recover(stmts, binop("And", tmp(1, 1), tmp(2, 1)))
+    assert isinstance(out, Const) and out.value == 0      # a < b and a == b cannot both hold
+
+
+def test_pass_only_rewrites_when_better():
+    # already-minimal conditions are left alone
+    blk = Block(0x1000, 0, statements=[cjump(binop("CmpLT", slot(-8, 4), c(5, 32), True, bits=1))])
+    assert PASS.optimize(blk.statements[0], stmt_idx=0, block=blk) is None
+    # no block context -> nothing
+    assert PASS.optimize(blk.statements[0]) is None
+    # a real improvement
+    sub = rflags(SUBL, conv(I32, 64), c(5))
+    blk = Block(0x1000, 0, statements=[cjump(_nz(binop("Xor", _bit(sub, 7), _bit(sub, 11))))])
+    new = PASS.optimize(blk.statements[0], stmt_idx=0, block=blk)
+    assert new is not None and new.condition.op == "CmpLT" and new.condition.signed
+    # idempotent
+    blk2 = Block(0x1000, 0, statements=[new])
+    assert PASS.optimize(new, stmt_idx=0, block=blk2) is None
+
+
+# ---------------------------------------------------------------------------
+# differential fuzzing against a concrete interpreter
+# ---------------------------------------------------------------------------
+STACK_BASE = 0x7FFF0000
+SLOT_LO, SLOT_HI = -96, 0          # the byte range random programs touch
+GLOBAL_BASE = 0x405000             # "static data" the random programs read
+
+
+def _fuzz_is_static(addr):
+    return GLOBAL_BASE <= addr < GLOBAL_BASE + 0x1000
+
+
+class _FuzzPass(VMConditionEvaluation):
+    """The pass as it runs with a project: it knows which constants are static addresses."""
+
+    __slots__ = ()
+
+    def _read_ro(self, addr, size, endness):
+        return None
+
+    def _is_static_addr(self, addr):
+        return _fuzz_is_static(addr)
+
+
+FUZZ_PASS = _FuzzPass(object(), None)
+
+
+class Machine:
+    """A tiny concrete AIL interpreter."""
+
+    def __init__(self, rnd):
+        self.rnd = rnd
+        self.mem = {}
+        self.regs = {}
+        self.tmps = {}
+
+    def byte(self, addr):
+        if addr not in self.mem:
+            self.mem[addr] = self.rnd.getrandbits(8)
+        return self.mem[addr]
+
+    def read(self, addr, size):
+        return sum(self.byte(addr + i) << (8 * i) for i in range(size))
+
+    def write(self, addr, size, value):
+        for i in range(size):
+            self.mem[addr + i] = (value >> (8 * i)) & 0xFF
+
+    def regbyte(self, off):
+        if off not in self.regs:
+            self.regs[off] = self.rnd.getrandbits(8)
+        return self.regs[off]
+
+    def havoc(self):
+        for k in list(self.mem):
+            self.mem[k] = self.rnd.getrandbits(8)
+        for k in list(self.regs):
+            self.regs[k] = self.rnd.getrandbits(8)
+        for k in list(self.tmps):
+            self.tmps[k] = self.rnd.getrandbits(64)
+
+    def ev(self, e):
+        if isinstance(e, Const):
+            return e.value
+        if isinstance(e, StackBaseOffset):
+            return (STACK_BASE + e.offset) & ((1 << 64) - 1)
+        if isinstance(e, Register):
+            return sum(self.regbyte(e.reg_offset + i) << (8 * i) for i in range(e.bits // 8))
+        if isinstance(e, Tmp):
+            if e.tmp_idx not in self.tmps:
+                self.tmps[e.tmp_idx] = self.rnd.getrandbits(64)
+            return self.tmps[e.tmp_idx] & ((1 << e.bits) - 1)
+        if isinstance(e, Load):
+            return self.read(self.ev(e.addr), e.size)
+        if isinstance(e, Convert):
+            v = self.ev(e.operand) & ((1 << e.from_bits) - 1)
+            if e.to_bits > e.from_bits and e.is_signed and (v >> (e.from_bits - 1)) & 1:
+                v |= ((1 << e.to_bits) - 1) ^ ((1 << e.from_bits) - 1)
+            return v & ((1 << e.to_bits) - 1)
+        if isinstance(e, UnaryOp):
+            v = self.ev(e.operand)
+            m = (1 << e.bits) - 1
+            if e.op == "BitwiseNeg":
+                return ~v & m
+            if e.op == "Neg":
+                return -v & m
+            if e.op == "Not":
+                assert e.bits == 1
+                return v ^ 1
+            raise NotImplementedError(e.op)
+        if isinstance(e, ITE):
+            return self.ev(e.iftrue) if self.ev(e.cond) else self.ev(e.iffalse)
+        if isinstance(e, DirtyExpression):
+            return self.ev(e.dirty_expr)
+        if isinstance(e, VEXCCallExpression):
+            ops = [self.ev(o) for o in e.operands]
+            family, width = decode_cc_op(ops[0], "amd64")
+            return concrete_flags(family, width, ops[1], ops[2], ops[3])
+        if isinstance(e, BinaryOp):
+            a, b = self.ev(e.operands[0]), self.ev(e.operands[1])
+            wa = e.operands[0].bits
+            m = (1 << e.bits) - 1
+            op = e.op
+            if op.startswith("Cmp"):
+                if e.signed:
+                    a = a - (1 << wa) if (a >> (wa - 1)) & 1 else a
+                    b = b - (1 << wa) if (b >> (wa - 1)) & 1 else b
+                return int({"CmpEQ": a == b, "CmpNE": a != b, "CmpLT": a < b, "CmpLE": a <= b,
+                            "CmpGT": a > b, "CmpGE": a >= b}[op])
+            if op == "Add":
+                return (a + b) & m
+            if op == "Sub":
+                return (a - b) & m
+            if op == "Mul":
+                return (a * b) & m
+            if op == "And":
+                return a & b
+            if op == "Or":
+                return a | b
+            if op == "Xor":
+                return a ^ b
+            if op == "Shl":
+                return (a << b) & m
+            if op == "Shr":
+                return a >> b
+            if op == "Rol":
+                b %= wa
+                return ((a << b) | (a >> (wa - b))) & m if b else a
+            if op == "LogicalAnd":
+                return int(bool(a) and bool(b))
+            if op == "LogicalOr":
+                return int(bool(a) or bool(b))
+            raise NotImplementedError(op)
+        raise NotImplementedError(type(e))
+
+    def step(self, s):
+        if isinstance(s, Label):
+            return
+        if isinstance(s, Assignment):
+            if isinstance(s.src, Call):
+                self.havoc()
+                return
+            v = self.ev(s.src)
+            if isinstance(s.dst, Tmp):
+                self.tmps[s.dst.tmp_idx] = v
+            else:
+                for i in range(s.dst.bits // 8):
+                    self.regs[s.dst.reg_offset + i] = (v >> (8 * i)) & 0xFF
+            return
+        if isinstance(s, Store):
+            if s.guard is not None and not self.ev(s.guard):
+                return
+            self.write(self.ev(s.addr), s.size, self.ev(s.data))
+            return
+        if isinstance(s, Call):
+            self.havoc()
+            return
+        raise NotImplementedError(type(s))
+
+
+class Gen:
+    """Random VM-flavoured blocks."""
+
+    SLOTS = [(-8, 4), (-16, 4), (-24, 8), (-32, 8), (-40, 8), (-44, 4), (-46, 8), (-56, 8), (-60, 4), (-72, 8),
+             (-70, 8), (-80, 8), (-88, 8), (-90, 4), (-96, 8)]
+    REGS = [(16, 64), (24, 64), (24, 32), (32, 64), (40, 64)]
+
+    def __init__(self, rnd):
+        self.rnd = rnd
+        self.tmps = []
+        self.flag_slots = []
+
+    def leaf(self, bits):
+        r = self.rnd.random()
+        if r < 0.25:
+            return c(self.rnd.choice([0, 1, 5, 6, 0x40, 0x80, 0x800, 0x815, ~0x815, -1, self.rnd.getrandbits(64)]), bits)
+        if r < 0.65:
+            off, size = self.rnd.choice([s for s in self.SLOTS if s[1] * 8 >= bits])
+            e = slot(off, size)
+            return e if e.bits == bits else conv(e, bits)
+        if r < 0.8 and self.tmps:
+            t = tmp(self.rnd.choice(self.tmps))
+            return t if bits == 64 else conv(t, bits)
+        if r < 0.88:
+            # a global, or a table entry indexed by something on the stack
+            addr = c(GLOBAL_BASE + 8 * self.rnd.randrange(4))
+            if self.rnd.random() < 0.5:
+                off, size = self.rnd.choice([s for s in self.SLOTS if s[1] == 8])
+                addr = binop("Add", addr, binop("And", slot(off, size), c(0x38)))
+            e = Load(None, addr, self.rnd.choice([4, 8]) if bits == 32 else 8, "Iend_LE")
+            return e if e.bits == bits else conv(e, bits)
+        ro, rb = self.rnd.choice(self.REGS)
+        e = reg(ro, rb)
+        if e.bits == bits:
+            return e
+        return conv(e, bits, self.rnd.random() < 0.3)
+
+    def expr(self, bits, depth):
+        if depth <= 0 or self.rnd.random() < 0.25:
+            return self.leaf(bits)
+        r = self.rnd.random()
+        if r < 0.35:
+            return binop(self.rnd.choice(["And", "Or", "Xor"]), self.expr(bits, depth - 1), self.expr(bits, depth - 1))
+        if r < 0.5:
+            return bnot(self.expr(bits, depth - 1))
+        if r < 0.62:
+            return binop(self.rnd.choice(["Add", "Sub"]), self.expr(bits, depth - 1), self.expr(bits, depth - 1))
+        if r < 0.72:
+            return binop(self.rnd.choice(["Shr", "Shl"]), self.expr(bits, depth - 1),
+                         c(self.rnd.choice([1, 6, 7, 8, 11, 31]), 8))
+        if r < 0.8 and bits == 64:
+            return conv(self.expr(32, depth - 1), 64, self.rnd.random() < 0.3)
+        if r < 0.86 and bits == 32:
+            return conv(self.expr(64, depth - 1), 32)
+        if bits == 64:
+            return self.flags(depth - 1)
+        return conv(self.flags(depth - 1), 32)
+
+    def flags(self, depth):
+        op = self.rnd.choice([ADDL, SUBL, SUBL, SUBL, LOGICL, LOGICL, LOGICQ, SUBQ, 0, 23, 27, 11, 15, 5, 17])
+        d1 = self.expr(64, depth)
+        if self.rnd.random() < 0.3 and op == ADDL:
+            d1 = conv(bnot(self.expr(32, depth)), 64)
+        d2 = c(self.rnd.choice([0, 5, 1, -1])) if self.rnd.random() < 0.6 else self.expr(64, depth)
+        nd = c(self.rnd.choice([0, 0, 1])) if self.rnd.random() < 0.8 else self.expr(64, 0)
+        return rflags(op, d1, d2, nd)
+
+    def stmt(self):
+        r = self.rnd.random()
+        if r < 0.55:
+            off, size = self.rnd.choice(self.SLOTS)
+            if self.rnd.random() < 0.3:
+                e = self.flags(1)
+                self.flag_slots.append((off, 8))
+                return store(off, e)
+            data = self.expr(size * 8, 2)
+            return store(off, data)
+        if r < 0.75:
+            idx = self.rnd.randrange(8)
+            self.tmps.append(idx)
+            return Assignment(None, tmp(idx), self.expr(64, 2))
+        if r < 0.85:
+            ro, rb = self.rnd.choice(self.REGS)
+            return Assignment(None, reg(ro, rb), self.expr(rb, 2))
+        if r < 0.89:
+            return Call(None, c(0x140001762))
+        if r < 0.92:
+            return Store(None, reg(*self.rnd.choice([(16, 64), (32, 64)])), self.expr(64, 1), 8, "Iend_LE")
+        if r < 0.95:
+            off, size = self.rnd.choice(self.SLOTS)
+            return store(off, self.expr(size * 8, 1), guard=binop("CmpNE", self.leaf(64), c(0), bits=1))
+        if r < 0.97:
+            return Assignment(None, reg(24), Call(None, c(0x1400), bits=64))
+        off, size = self.rnd.choice(self.SLOTS)
+        return store(off, c(self.rnd.getrandbits(8), 8), size=1)
+
+    def cond(self):
+        def word():
+            if self.flag_slots and self.rnd.random() < 0.7:
+                off, size = self.rnd.choice(self.flag_slots)
+                return slot(off, size)
+            return self.expr(64, 2)
+
+        def fbit(w):
+            return _bit(w, self.rnd.choice([0, 6, 7, 11, 6, 7, 11, 2, 4, 21]))
+
+        r = self.rnd.random()
+        w = word()
+        if r < 0.3:
+            x = fbit(w)
+        elif r < 0.5:
+            x = binop("Xor", _bit(w, 7), _bit(w, 11))
+        elif r < 0.65:
+            x = binop("Or", _bit(w, 6), binop("Xor", _bit(w, 7), _bit(w, 11)))
+        elif r < 0.75:
+            x = binop("Or", _bit(w, 0), _bit(w, 6))
+        elif r < 0.85:
+            x = binop(self.rnd.choice(["And", "Or", "Xor"]), fbit(w), fbit(word()))
+        else:
+            mask = binop("Add", c(-1), fbit(w))
+            x = binop("Add", binop("And", mask, c(0x1111)), binop("And", bnot(mask), c(0x2222)))
+            return binop(self.rnd.choice(["CmpEQ", "CmpNE"]), x, c(self.rnd.choice([0x1111, 0x2222, 0x3333])), bits=1)
+        return binop(self.rnd.choice(["CmpEQ", "CmpNE"]), x, c(0), bits=1)
+
+
+def _run_fuzz(seed, programs, states):
+    rnd = random.Random(seed)
+    recovered = rewritten = checked = 0
+    for pi in range(programs):
+        gen = Gen(rnd)
+        stmts = [gen.stmt() for _ in range(rnd.randrange(1, 14))]
+        cond = gen.cond()
+        # the use can be anywhere: later statements must not matter
+        tail = [gen.stmt() for _ in range(rnd.randrange(0, 3))]
+        blk = Block(0x1000, 0, statements=stmts + [cjump(cond)] + tail)
+        use = len(stmts)
+        ev = BlockEvaluator(blk, use, is_static_addr=_fuzz_is_static)
+        bit = ev.evaluate_bool(cond)
+        new_cond = ev.to_expr(bit, TAGS)
+        new_stmt = FUZZ_PASS.optimize(blk.statements[use], stmt_idx=use, block=blk)
+        if new_cond is None and new_stmt is None:
+            continue
+        recovered += new_cond is not None
+        rewritten += new_stmt is not None
+        for si in range(states):
+            m = Machine(random.Random(seed * 1000003 + pi * 131 + si))
+            # make pointer registers alias the slot area, and bias the values
+            # towards the interesting neighbourhood of the constants used
+            for ro in (16, 32):
+                if rnd.random() < 0.3:
+                    ptr = GLOBAL_BASE + rnd.randrange(0, 0x50)     # pointer stores can hit the globals too
+                else:
+                    ptr = STACK_BASE + rnd.randrange(SLOT_LO, SLOT_HI - 8)
+                for i in range(8):
+                    m.regs[ro + i] = (ptr >> (8 * i)) & 0xFF
+            for off in range(SLOT_LO, SLOT_HI):
+                m.mem[STACK_BASE + off] = rnd.choice([0, 0, 5, 4, 6, 0xFF, 0x80, 0x7F, rnd.getrandbits(8)])
+            for off in range(0, 0x60):
+                m.mem[GLOBAL_BASE + off] = rnd.choice([0, 0, 0, 5, 0xFF, rnd.getrandbits(8)])
+            for s in stmts:
+                m.step(s)
+            want = m.ev(cond)
+            for label, got_expr in (("to_expr", new_cond), ("pass", None if new_stmt is None else new_stmt.condition)):
+                if got_expr is None:
+                    continue
+                got = m.ev(got_expr)
+                assert bool(got) == bool(want), "MISMATCH seed=%d program=%d state=%d via %s\n%s\n--- cond: %s\n--- new:  %s" % (
+                    seed, pi, si, label, "\n".join(str(s) for s in stmts), cond, got_expr)
+                checked += 1
+    return recovered, rewritten, checked
+
+
+def test_differential_fuzz():
+    programs = int(os.environ.get("BLOCK_EVAL_FUZZ_PROGRAMS", "1500"))
+    seed = int(os.environ.get("BLOCK_EVAL_FUZZ_SEED", "20261222"))
+    recovered, rewritten, checked = _run_fuzz(seed, programs, 6)
+    print("    fuzz: %d programs, %d recovered, %d rewritten by the pass, %d comparisons" % (
+        programs, recovered, rewritten, checked))
+    # the fuzzer must actually exercise the recovery, or it proves nothing
+    assert recovered >= programs // 20, recovered
+    assert rewritten >= programs // 60, rewritten
+
+
+if __name__ == "__main__":
+    import sys
+    import traceback
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+            print("PASS " + fn.__name__)
+        except Exception:  # pylint:disable=broad-except
+            failed += 1
+            print("FAIL " + fn.__name__)
+            traceback.print_exc()
+    print(f"\n{len(fns) - failed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)

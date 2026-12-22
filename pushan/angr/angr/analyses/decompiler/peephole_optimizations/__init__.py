@@ -56,6 +56,7 @@ from .remove_unused_ndep import RemoveUnusedNdeps
 from .flag_condition_recovery import FlagConditionRecovery
 from .masked_select_to_ite import MaskedSelectToITE
 from .ite_hoist import ITEHoisting
+from .vm_condition_evaluation import VMConditionEvaluation
 #from .inlined_strcpy import InlinedStrcpy
 #from .inlined_strcpy_consolidation import InlinedStrcpyConsolidation
 
