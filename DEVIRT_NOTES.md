@@ -99,7 +99,7 @@ a VEX flag-helper call):
 | smt_no_solve_vmp | 133 | 26 | 4 | 0 |
 
 `newstar_backdoor_vmp` is longer than upstream's because it now contains the
-fifteen assignments that initialise the `sockaddr` and `STARTUPINFO`
+twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
 structures, which upstream's output had dropped. The two flag-helper lines
 that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
 the frontier list).
