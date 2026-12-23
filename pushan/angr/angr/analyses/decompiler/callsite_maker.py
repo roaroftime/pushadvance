@@ -85,6 +85,8 @@ class CallSiteMaker(Analysis):
             cc = self.kb.callsite_prototypes.get_cc(self.block.addr)
             prototype = self.kb.callsite_prototypes.get_prototype(self.block.addr)
 
+        prototype = self._format_function_prototype(func, prototype)
+
         args = None
         arg_defs = []
         arg_locs = None
@@ -97,7 +99,7 @@ class CallSiteMaker(Analysis):
                 arg_locs = cc.arg_locs(prototype)
                 if prototype.variadic:
                     # determine the number of variadic arguments
-                    variadic_args = self._determine_variadic_arguments(func, cc, last_stmt)
+                    variadic_args = self._determine_variadic_arguments(func, cc, last_stmt, prototype)
                     if variadic_args:
                         callsite_ty = copy.copy(prototype)
                         callsite_ty.args = list(callsite_ty.args)
@@ -315,13 +317,43 @@ class CallSiteMaker(Analysis):
 
         return s
 
-    def _determine_variadic_arguments(self, func: Optional["Function"], cc: SimCC, call_stmt) -> Optional[int]:
-        if func is not None and "printf" in func.name or "scanf" in func.name:
-            return self._determine_variadic_arguments_for_format_strings(func, cc, call_stmt)
+    def _format_function_prototype(self, func: Optional["Function"], prototype):
+        """
+        The prototype to use for a call to a printf- or scanf-like function.
+
+        angr's definitions of the Windows C runtime declare printf, scanf, sprintf and friends without their
+        variadic part ("(char*) -> char*").  With such a prototype every formatted argument is dropped from the
+        call site, and the code that computed it is then removed as dead.  For a function that is one of libc's
+        format functions by name, use libc's variadic prototype unless the given one is variadic already.
+        """
+        if func is None or (prototype is not None and prototype.variadic):
+            return prototype
+        name = func.name.lstrip("_") if isinstance(func.name, str) else ""
+        if "printf" not in name and "scanf" not in name:
+            return prototype
+        try:
+            from angr.procedures import SIM_LIBRARIES  # pylint:disable=import-outside-toplevel
+
+            libc = SIM_LIBRARIES.get("libc.so")
+            libc_proto = libc.get_prototype(name, arch=self.project.arch) if libc is not None else None
+        except Exception:  # pylint:disable=broad-except
+            return prototype
+        if libc_proto is None or not libc_proto.variadic:
+            return prototype
+        if prototype is not None and len(libc_proto.args) != len(prototype.args):
+            # not the same function after all
+            return prototype
+        return libc_proto
+
+    def _determine_variadic_arguments(self, func: Optional["Function"], cc: SimCC, call_stmt,
+                                      prototype=None) -> Optional[int]:
+        if func is not None and ("printf" in func.name or "scanf" in func.name):
+            return self._determine_variadic_arguments_for_format_strings(func, cc, call_stmt, prototype)
         return None
 
-    def _determine_variadic_arguments_for_format_strings(self, func, cc: SimCC, call_stmt) -> Optional[int]:
-        proto = func.prototype
+    def _determine_variadic_arguments_for_format_strings(self, func, cc: SimCC, call_stmt,
+                                                         prototype=None) -> Optional[int]:
+        proto = prototype if prototype is not None else func.prototype
         if proto is None:
             # TODO: Support cases where prototypes are not available
             return None

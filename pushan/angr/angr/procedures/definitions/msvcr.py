@@ -17,3 +17,15 @@ libc.set_default_cc('AMD64', SimCCMicrosoftAMD64)
 for name, procedure in libc.procedures.items():
     if procedure.prototype is not None:
         libc.set_prototype(name, procedure.prototype)
+
+# The prototypes above are the stubs' own, which know the fixed arguments only: printf, scanf, sprintf and the
+# other format functions come out as "(char*) -> char*". A call site built from such a prototype has no
+# formatted arguments, and the code that computed them is then removed as dead. The C library's declarations
+# are the same on every platform as far as the variadic part goes, so take those.
+from .glibc import libc as _glibc  # pylint:disable=wrong-import-position
+
+for name, proto in _glibc.prototypes.items():
+    if proto is not None and proto.variadic and name in libc.procedures:
+        current = libc.prototypes.get(name)
+        if current is None or (not current.variadic and len(current.args) == len(proto.args)):
+            libc.set_prototype(name, proto)

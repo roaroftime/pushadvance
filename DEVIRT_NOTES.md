@@ -11,9 +11,9 @@ handler-address comparison. This fork recovers the source-level condition.
 | --- | --- | --- | --- |
 | just_if_vmp | VMProtect | ~1500-char flag blob | `if ((int)v0 - 5)`  (`v0 != 5`) |
 | just_if_ultra_vmp | VMProtect "ultra" | 169 lines, ~1500-char flag blob | 12 lines, `if ((int)v0 - 5)` |
-| just_if_themida | Themida Fish | flag blob | `if (v0 == 5)` |
+| just_if_themida | Themida Fish | flag blob, string address computed through a VM-context global | `if (v0 != 5) printf(…) else printf(…)` |
 | just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
-| just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 == 5)` |
+| just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 != 5)` |
 | loop_themida | Themida Fish | flag blob | `for (v0 = 0; v0 < 5; …)` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
@@ -323,6 +323,19 @@ dead is not a peephole's call.
   tracker cannot resolve, and only when all predecessors agree; otherwise
   nothing changes. `just_if_ultra_vmp` goes from 170 lines to the same 12 as
   the non-ultra build.
+* **Format functions of the Windows C runtime were not variadic**
+  (`procedures/definitions/msvcr.py`, `analyses/decompiler/callsite_maker.py`).
+  The `msvcr*.dll` definitions take their prototypes from the stub procedures,
+  which know the fixed arguments only: `printf`, `scanf` and `sprintf` were
+  `(char*) -> char*`. A sample that hooks `printf` through `msvcr100.dll` (most
+  of the Themida ones do) therefore had no formatted arguments at the call,
+  and everything that computed them was removed as dead, by the pipeline's own
+  dead-assignment elimination and again by the decompiler. `loop_themida`
+  printed `printf("%d")` with an empty loop body, upstream and here: the
+  `k = k + 1` of the source was gone. The runtime's format functions now use
+  the C library's variadic declarations, and the call-site maker does the same
+  for a printf- or scanf-like callee whose prototype (for instance one stored
+  in an older dump) is not variadic.
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever

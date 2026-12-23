@@ -17,7 +17,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${PUSHAN_IMAGE:-pushan-artifact:latest}"
 SRC="$REPO/pushan/angr/angr"
 DST=/opt/pushan/lib/python3.12/site-packages/angr
-DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py}"
+DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py analyses/decompiler/callsite_maker.py procedures/definitions/msvcr.py}"
 PY=/opt/pushan/bin/python
 
 MOUNTS=(-v "$REPO:/work")
