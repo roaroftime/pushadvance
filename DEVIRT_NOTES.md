@@ -14,7 +14,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | just_if_themida | Themida Fish | flag blob, string address computed through a VM-context global | `if (v0 != 5) printf(…) else printf(…)` |
 | just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
 | just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 != 5)` |
-| loop_themida | Themida Fish | flag blob | `for (v0 = 0; v0 < 5; …)` |
+| loop_themida | Themida Fish | flag blob, loop body and `printf` argument missing | `for (v0 = 0; v0 < 5; v0 += 1) { v1 += 1; }` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
@@ -259,7 +259,7 @@ overlap test, sweeping general-purpose registers) makes it fail.
     printf(&g_14001ad08, v2);
 ```
 
-### 6. `static_store_load_forwarding.py` — constants through global memory
+### 6. `static_store_load_forwarding.py` — values through global memory
 
 Themida keeps its VM context in the data section, so a block that needs the
 address of a string computes it as
@@ -269,16 +269,47 @@ STORE(0x7ff75452ef16) = 0x7d67
 printf(Load(0x7ff75452ef16) + 0x7ff7544f42a9)
 ```
 
+and `k = k + 1; i = i + 1` in a loop body is
+
+```
+STORE(G) = k;  STORE(G) = Load(G) + 1;  k = Load(G);
+STORE(G) = i;  STORE(G) = Load(G) + 1;  i = Load(G);
+```
+
 The propagator forwards values through registers and stack slots but not
 through global memory, and the output read
-`g_7ff75452ef16 = 32103; printf(g_7ff75452ef16 + sub_7ff7544f42a9);`. Inside
-one block only straight-line order has to hold: a load whose bytes were all
-written with constants earlier in the block, with no call, no store through a
-pointer and no unknown statement in between, reads those constants (stack
-stores cannot alias a static address). The rule tracks the written bytes, so
-partial reads and reads spanning two stores work, in either endianness. Only
-constants are forwarded and the store itself stays; whether global memory is
-dead is not a peephole's call.
+`g_7ff75452ef16 = 32103; printf(g_7ff75452ef16 + sub_7ff7544f42a9);` and
+`g = v1; g = g + 1; v1 = g; g = v0; g = g + 1;`. Inside one block only
+straight-line order has to hold, and the rule uses exactly that:
+
+* a load whose bytes were all written with constants earlier in the block
+  reads those constants (tracked per byte, so partial reads and reads spanning
+  two stores work, in either endianness);
+* a load of exactly what an earlier store wrote reads the stored expression,
+  as long as nothing the expression depends on — a register, a temporary, a
+  stack slot, another static address — has been assigned in between;
+* a store that a later store in the block overwrites completely, with nothing
+  in between that could have read it, is dropped.
+
+A call or an unknown statement forgets everything; a store through a pointer
+forgets every known value and a load through a pointer counts as a read of
+every pending store; stack stores cannot alias a static address. The last
+store to an address in a block always stays: whether global memory is dead
+at the end of the block is not a peephole's call. The rule has its own
+differential fuzzer (random blocks in which calls read and scramble the
+globals and pointers may point at them; ten planted bugs are each caught).
+
+With the variadic `printf` fix below, `loop_themida` goes from an empty loop
+body to
+
+```c
+    v1 = 0;
+    for (v0 = 0; v0 < 5; v0 += 1)
+    {
+        v1 += 1;
+    }
+    printf(&g_7ff71d86cf20, v1);
+```
 
 ## Fixes to upstream behaviour found on the way
 
