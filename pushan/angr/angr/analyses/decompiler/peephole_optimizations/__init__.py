@@ -58,6 +58,8 @@ from .masked_select_to_ite import MaskedSelectToITE
 from .ite_hoist import ITEHoisting
 from .vm_condition_evaluation import VMConditionEvaluation, VMConditionSnapshot
 from .static_store_load_forwarding import StaticStoreLoadForwarding
+from .bitwise_canonicalization import BitwiseCanonicalization
+from .equality_with_offset import EqualityWithOffset
 #from .inlined_strcpy import InlinedStrcpy
 #from .inlined_strcpy_consolidation import InlinedStrcpyConsolidation
 

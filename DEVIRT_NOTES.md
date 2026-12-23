@@ -9,14 +9,15 @@ handler-address comparison. This fork recovers the source-level condition.
 
 | sample | obfuscator / VM | upstream | this fork |
 | --- | --- | --- | --- |
-| just_if_vmp | VMProtect | ~1500-char flag blob | `if ((int)v0 - 5)`  (`v0 != 5`) |
-| just_if_ultra_vmp | VMProtect "ultra" | 169 lines, ~1500-char flag blob | 12 lines, `if ((int)v0 - 5)` |
+| just_if_vmp | VMProtect | ~1500-char flag blob | `if ((int)v0 != 5)` |
+| just_if_ultra_vmp | VMProtect "ultra" | 169 lines, ~1500-char flag blob | 12 lines, `if ((int)v0 != 5)` |
 | just_if_themida | Themida Fish | flag blob, string address computed through a VM-context global | `if (v0 != 5) printf(…) else printf(…)` |
 | just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
 | just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 != 5)` |
 | loop_themida | Themida Fish | flag blob, loop body and `printf` argument missing | `for (v0 = 0; v0 < 5; v0 += 1) { v1 += 1; }` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
+| newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 40 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { …; if (!v14) break; … }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
 Each matches the original source (`if (input == 5) … else …`,
@@ -204,9 +205,15 @@ decompiler's own simplifications do not remove stores to memory they cannot
 prove dead. This pass runs on the final AIL graph, where the whole function is
 visible, and does three things:
 
-* a slot stored once in a block whose only read *in the entire function* is an
-  identical load later in the same block: the load is replaced by the stored
-  expression and the store removed;
+* a value stored in a slot that has exactly one reader, an identical load
+  later in the same block: the load is replaced by the stored expression and
+  the store removed. "Exactly one reader" is decided in one of two ways. If
+  the block overwrites the slot further down, only the reads up to (and in)
+  the overwriting statement can see the value — a VM reuses one scratch slot
+  for every intermediate result, `v5 = ~p; v5 = ~(c & v5); v5 = …`.
+  Otherwise the value may leave the block, and the load has to be the only
+  read of the slot *in the entire function*. Temporaries are forwarded the
+  same way;
 * the same where the read and the store differ in width: a read of the low
   part of what was stored (the stored expression is truncated), or a wider
   load immediately truncated back to the stored width (`v0 = x; v1 = 0; …
@@ -231,8 +238,9 @@ from the stack is visible in the call. At an unresolved call site a "dead"
 store may be an outgoing stack argument, and the whole function is left
 alone. The stored expression is moved down to its use only if nothing in
 between can change what it reads: no store to a slot it loads, no call or
-store through a pointer if it loads memory that is not private, no call or
-assignment if it reads a register. Statements are replaced, never mutated;
+store through a pointer if it loads memory that is not private, no store to
+an address-taken slot if it loads through a pointer, no call or assignment if
+it reads a register. Statements are replaced, never mutated;
 anything the pass does not model (guarded stores, unknown statement kinds)
 makes it give up for the function. `decompiler.FORWARD_STACK_TEMPS = False`
 turns it off.
@@ -246,7 +254,9 @@ arguments and the memory behind them, stores through pointers, branch
 conditions, returned values, registers at the return — must be identical.
 Planting any of five bugs in the pass (ignoring an intervening write, moving
 an expression past something that changes it, ignoring escapes, a wrong
-overlap test, sweeping general-purpose registers) makes it fail.
+overlap test, sweeping general-purpose registers) makes it fail. It has also
+earned its keep: it found that a load through a pointer was being moved past
+a direct store to an address-taken slot the pointer could refer to.
 
 `loop_vmp` becomes
 
@@ -311,6 +321,41 @@ body to
     printf(&g_7ff71d86cf20, v1);
 ```
 
+### 7. `bitwise_canonicalization.py` — NOR networks
+
+VMProtect's VM has one logic handler, NOR (some builds: NAND); every `&`,
+`|`, `^` and `~` of the protected code becomes a network of it, in whatever
+shape that build's compiler produced. Rules for individual shapes never end,
+so this rule ignores the shape: it takes a maximal tree of
+And/Or/Xor/BitwiseNeg nodes, treats whatever hangs below it as opaque inputs
+(at most three distinct ones), and computes the tree's truth table over them
+— bitwise operators act on each bit position independently, so the table of
+one bit is the table of the word. If the table depends on at most two inputs,
+the tree is replaced by the direct expression of that table (a constant, an
+input, its complement, or one operator with at most one complement), provided
+that takes fewer operators. `0` and all-ones are constants of the table; any
+other constant is just an input. Three-input functions are left alone on
+purpose: their shortest forms are less readable than what is there (a
+multiplexer would become `b ^ (c & (a ^ b))`), and other rules match the
+readable ones. An input containing a call is never dropped or duplicated.
+
+The rule runs with the other expression peepholes, and once more after the
+scratch-slot forwarding of section 5, which is where a NOR-encoded expression
+that the VM spread over several slots first becomes a single expression.
+
+### 8. `equality_with_offset.py`, `vm_protect_sub_as_not.py` — compare with the value
+
+A compare is a subtraction tested for zero, and that is how a condition looks
+once its flags are resolved: `if ((int)v0 - 5)`, `if (!(handle + 1))`.
+Equality is the one comparison for which moving a term to the other side is
+exact modulo 2^n, so `x ± C == K` becomes `x == K ∓ C` and `x - y == 0`
+becomes `x == y`; the ordered comparisons are left alone. Upstream's rule for
+VMProtect's subtraction, `~(~a + b) = a - b`, missed the two other shapes the
+same identity takes after an earlier rule has reordered the sum or turned
+`+ 0xffffffff` into `- 1`: `~(b + ~a)` and `~(~a - b) = a + b`. Together they
+turn the `INVALID_HANDLE_VALUE` test of `newstar_infect_vmp` from
+`~(~h - 1) == 0` into `h == 0xffffffff`.
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
@@ -367,6 +412,19 @@ body to
   the C library's variadic declarations, and the call-site maker does the same
   for a printf- or scanf-like callee whose prototype (for instance one stored
   in an older dump) is not variadic.
+* **The AIL propagator had no handler for `LogicalOr`**
+  (`analyses/propagator/engine_ail.py`). It has one for `LogicalAnd`; an
+  expression containing `a || b` evaluated to `None`, and the handler of
+  whatever enclosed it — here a `Convert` — dereferenced that.
+  `newstar_infect_vmp` died there with an `AttributeError` as soon as the
+  condition passes produced `(x == 0) || (y == 0)` inside an assignment.
+* **Narrowing a comparison through a sign extension kept the wide constant**
+  (`peephole_optimizations/remove_redundant_conversions.py`).
+  `Conv(32->s64, x) == 0xfffffffffffb1458` was rewritten to `x == C` with `C` a
+  32-bit constant still holding the 64-bit value, which nothing equals, so the
+  branch became `if (0)`. The constant is now truncated to the narrow width.
+  The equality rule of section 8 exposed it by moving a (larger) table base
+  across a comparison in `just_if_vmp`; the replay sweep caught it.
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever

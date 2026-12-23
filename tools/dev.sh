@@ -27,7 +27,8 @@ done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const
        test_block_eval test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
-       test_static_store_load_forwarding"
+       test_static_store_load_forwarding test_bitwise_canonicalization
+       test_equality_with_offset test_propagator_logical_or"
 
 cmd="${1:-}"
 [ $# -gt 0 ] && shift

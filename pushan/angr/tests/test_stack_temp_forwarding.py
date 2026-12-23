@@ -8,7 +8,7 @@ import itertools
 
 import networkx
 from ailment import Block
-from ailment.expression import BinaryOp, Convert, Const, Tmp, Load, Register, StackBaseOffset
+from ailment.expression import BinaryOp, UnaryOp, Convert, Const, Tmp, Load, Register, StackBaseOffset
 from ailment.statement import Assignment, Store, Call, ConditionalJump, Jump, Return  # pylint:disable=unused-import
 from angr.analyses.decompiler.stack_temp_forwarding import forward_stack_temps
 
@@ -238,6 +238,40 @@ def test_memory_source_and_a_store_in_between():
     assert text(bs[0])[:2] == before[:2], "a load through a pointer must not be moved across a store through a pointer"
 
 
+def test_pointer_load_and_a_store_to_an_escaped_slot_in_between():
+    """t = *p; x = 7; return t   with p possibly &x: found by the fuzzer (seed 32, program 757)."""
+    rbx = lambda: Register(next(_ids), None, 40, 64)
+    t = lambda: Tmp(next(_ids), None, 2, 64)
+    g, bs = graph([
+        Assignment(next(_ids), rbx(), sb(-0x40)),
+        Assignment(next(_ids), t(), Load(next(_ids), rbx(), 8, "Iend_LE")),
+        st(-0x40, c(7, 64), size=8),
+        Return(next(_ids), [add(t(), ld(-0x40, 8))]),
+    ])
+    before = text(bs[0])
+    forward_stack_temps(g)
+    assert text(bs[0]) == before
+    # the same through a private scratch slot instead of a temporary
+    g, bs = graph([
+        Assignment(next(_ids), rbx(), sb(-0x40)),
+        st(-0x100, Load(next(_ids), rbx(), 8, "Iend_LE"), size=8),
+        st(-0x40, c(7, 64), size=8),
+        Return(next(_ids), [add(ld(-0x100, 8), ld(-0x40, 8))]),
+    ])
+    before = text(bs[0])
+    forward_stack_temps(g)
+    assert text(bs[0]) == before
+    # a store to a private slot in between is no obstacle
+    g, (b,) = graph([
+        Assignment(next(_ids), rbx(), sb(-0x40)),
+        Assignment(next(_ids), t(), Load(next(_ids), rbx(), 8, "Iend_LE")),
+        st(-0x100, c(7, 64), size=8),
+        Return(next(_ids), [add(t(), ld(-0x100, 8))]),
+    ])
+    forward_stack_temps(g)
+    assert isinstance(b.statements[-1].ret_exprs[0].operands[0], Load)
+
+
 def test_wider_read_that_is_not_truncated():
     g, bs = graph([
         st(-0x40, ld(-0x18)),
@@ -305,12 +339,14 @@ def test_flag_registers_and_temporaries():
         Return(next(_ids), [c(0)]),
     ]
     g, (b,) = graph(stmts())
-    assert forward_stack_temps(g, arch=arch) == 2
+    assert forward_stack_temps(g, arch=arch) == 3
     kept = [x.dst for x in b.statements if isinstance(x, Assignment)]
-    assert len(kept) == 2 and isinstance(kept[0], Tmp) and kept[0].tmp_idx == 8 and isinstance(kept[1], Register)
-    # without an architecture the pass does not know which registers are flags: only the dead temporary goes
+    assert len(kept) == 1 and isinstance(kept[0], Register)
+    # the live temporary had a single reader and went into it
+    assert isinstance(b.statements[1], Call) and b.statements[1].args[0].value == 3
+    # without an architecture the pass does not know which registers are flags
     g, (b,) = graph(stmts())
-    assert forward_stack_temps(g) == 1 and len(b.statements) == 5
+    assert forward_stack_temps(g) == 2 and len(b.statements) == 4
     assert isinstance(b.statements[0], Assignment) and isinstance(b.statements[0].dst, Register)
 
 
@@ -323,6 +359,78 @@ def test_flag_register_read_by_something_live_is_kept():
                         Const(next(_ids), None, 0x1000, 64), Const(next(_ids), None, 0x1100, 64)),
     ])
     assert forward_stack_temps(g, arch=arch) == 0 and len(bs[0].statements) == 2
+
+
+# --- a slot the block reuses, and temporaries ----------------------------------------------------
+
+def test_reused_scratch_slot():
+    """v5 = ~p; v5 = ~(c & v5); v5 = ~((c | ~p) & v5); t = v5; f(t): one slot, three values, each read once.
+
+    The stack-cookie epilogue of samples/newstar_infect_vmp.  The slot is read three times in the function, but
+    the block overwrites it after each read, so every value has exactly one reader."""
+    P, C, S = -0x360, -0x8, -0x364
+    neg = lambda e: UnaryOp(next(_ids), "BitwiseNeg", e)
+    band = lambda x, y: BinaryOp(next(_ids), "And", [x, y], False, bits=32)
+    bor = lambda x, y: BinaryOp(next(_ids), "Or", [x, y], False, bits=32)
+    p = lambda: Convert(next(_ids), 64, 32, False, sb(P))
+    t = lambda: Tmp(next(_ids), None, 467, 32)
+    g, (b, _) = graph([
+        st(S, neg(p())),
+        st(S, neg(band(ld(C), ld(S)))),
+        st(S, neg(band(bor(ld(C), neg(p())), ld(S)))),
+        Assignment(next(_ids), t(), ld(S)),
+        call(t()),
+        Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
+    ], [st(S, c(0)), Return(next(_ids), [ld(S)])], edges=[(0, 1)])
+    assert forward_stack_temps(g) == 3
+    assert [type(x) for x in b.statements] == [Store, Call, Jump]
+    # the last value of the block still goes to the slot (the next block overwrites it, but that is its business)
+    final = b.statements[0].data
+    assert final.op == "BitwiseNeg" and "Load" not in str(final).replace("Load(addr=stack_base-8", "")
+
+
+def test_value_that_leaves_the_block_is_not_local():
+    """The same slot without the overwrite: the first value may be read by the other block."""
+    g, bs = graph([st(-0x100, ld(-0x18)), st(-0x20, ld(-0x100))],
+                  [Return(next(_ids), [add(ld(-0x100), ld(-0x20))])], edges=[(0, 1)])
+    _unchanged(g, bs)
+
+
+def test_overwritten_before_any_read_is_dead():
+    g, (b, _) = graph([st(-0x100, ld(-0x18)), st(-0x100, ld(-0x1c))],
+                      [Return(next(_ids), [ld(-0x100)])], edges=[(0, 1)])
+    assert forward_stack_temps(g) == 1
+    assert len(b.statements) == 1 and b.statements[0].data.addr.offset == -0x1c
+
+
+def test_temporary_with_one_reader():
+    t = lambda n: Tmp(next(_ids), None, n, 32)
+    # assigned once, read once
+    g, (b,) = graph([Assignment(next(_ids), t(1), add(ld(-0x18), c(1))), Return(next(_ids), [t(1)])])
+    assert forward_stack_temps(g) == 1 and b.statements[0].ret_exprs[0].op == "Add"
+    # reassigned further down: each value has its own single reader
+    through_pointer = lambda data: Store(next(_ids), Register(next(_ids), None, 24, 64), data, 4, "Iend_LE")
+    g, (b,) = graph([Assignment(next(_ids), t(1), ld(-0x18)), through_pointer(t(1)),
+                     Assignment(next(_ids), t(1), ld(-0x1c)), Return(next(_ids), [t(1)])])
+    assert forward_stack_temps(g) == 2
+    assert [type(x) for x in b.statements] == [Store, Return]
+    assert b.statements[0].data.addr.offset == -0x18 and b.statements[1].ret_exprs[0].addr.offset == -0x1c
+    # reassigned before anything read it: the first assignment goes
+    g, (b,) = graph([Assignment(next(_ids), t(1), ld(-0x18)), Assignment(next(_ids), t(1), ld(-0x1c)),
+                     through_pointer(t(1)), through_pointer(t(1))])
+    assert forward_stack_temps(g) == 1
+    assert b.statements[0].src.addr.offset == -0x1c and len(b.statements) == 3
+    # two readers: stays
+    g, bs = graph([Assignment(next(_ids), t(1), ld(-0x18)), Return(next(_ids), [add(t(1), t(1))])])
+    _unchanged(g, bs)
+    # its source is overwritten before the reader: stays
+    g, bs = graph([Assignment(next(_ids), t(1), ld(-0x18)), st(-0x18, c(9)), Return(next(_ids), [add(t(1), ld(-0x18))])])
+    _unchanged(g, bs)
+    # t = t + 1 read once: the reader sees the old value plus one
+    g, (b,) = graph([Assignment(next(_ids), t(1), ld(-0x18)), call(),
+                     Assignment(next(_ids), t(1), add(t(1), c(1))), Return(next(_ids), [t(1)])])
+    forward_stack_temps(g)
+    assert isinstance(b.statements[-1], Return)
 
 
 # --- dead stores and privacy -------------------------------------------------------------------

@@ -22,7 +22,7 @@ from .decompilation_options import DecompilationOption
 from .decompilation_cache import DecompilationCache
 from .utils import remove_labels
 from .sequence_walker import SequenceWalker
-from .stack_temp_forwarding import forward_stack_temps
+from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -202,7 +202,8 @@ class Decompiler(Analysis):
         # forward single-use stack temporaries and drop stack stores nobody reads
         if FORWARD_STACK_TEMPS:
             try:
-                forward_stack_temps(clinic.graph, arch=self.project.arch)
+                if forward_stack_temps(clinic.graph, arch=self.project.arch):
+                    simplify_merged_logic(clinic.graph, self.project, self.kb, self.func.addr)
             except Exception:  # pylint:disable=broad-except
                 l.warning("Forwarding stack temporaries failed; continuing without it.", exc_info=True)
 

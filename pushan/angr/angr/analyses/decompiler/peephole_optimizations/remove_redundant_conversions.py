@@ -21,7 +21,11 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
                     if 0 <= expr.operands[1].value <= ((1 << from_bits) - 1) or expr.operands[1].value >= (
                         1 << to_bits
                     ) - (1 << (from_bits - 1)):
-                        con = Const(None, None, expr.operands[1].value, from_bits, **expr.operands[1].tags)
+                        # the constant may be the sign extension of a negative value: keep the low bits only
+                        con = Const(
+                            None, None, expr.operands[1].value & ((1 << from_bits) - 1), from_bits,
+                            **expr.operands[1].tags
+                        )
                         new_expr = BinaryOp(
                             expr.idx, "And", (expr.operands[0].operand, con), expr.signed, bits=from_bits, **expr.tags
                         )
@@ -49,7 +53,12 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
                     if 0 <= expr.operands[1].value <= ((1 << from_bits) - 1) or (
                         expr.operands[0].is_signed and expr.operands[1].value >= (1 << to_bits) - (1 << (from_bits - 1))
                     ):
-                        con = Const(None, None, expr.operands[1].value, from_bits, **expr.operands[1].tags)
+                        # a constant in the sign-extended range used to be passed on unmasked: a 32-bit Const
+                        # holding 0xfffffffffffb1458, which no 32-bit value ever equals
+                        con = Const(
+                            None, None, expr.operands[1].value & ((1 << from_bits) - 1), from_bits,
+                            **expr.operands[1].tags
+                        )
                         new_expr = BinaryOp(
                             expr.idx, expr.op, (expr.operands[0].operand, con), expr.signed, bits=1, **expr.tags
                         )

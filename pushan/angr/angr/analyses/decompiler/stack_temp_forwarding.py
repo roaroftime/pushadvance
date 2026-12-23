@@ -12,9 +12,13 @@ simplifications leave stack stores alone unless they can prove them dead, which 
 memory.  This pass works on the final AIL graph, where the whole function is visible, and
 rewrites three shapes:
 
-* **forward** -- a stack slot is stored once in a block and its only read *in the entire function*
-  is an identical load later in the same block: the load is replaced by the stored expression
-  and the store removed;
+* **forward** -- the value a statement stores in a stack slot has exactly one reader, an identical
+  load later in the same block: the load is replaced by the stored expression and the store
+  removed.  "Exactly one reader" is decided in one of two ways.  If the block overwrites the slot
+  further down, only the reads up to (and in) the overwriting statement can see the value; a VM
+  reuses one scratch slot for every intermediate result, ``v5 = ~p; v5 = ~(c & v5); v5 = ...``.
+  Otherwise the value may leave the block, and the load has to be the only read of the slot in
+  the entire function.  Temporaries are forwarded the same way;
 * **partial read** -- the same, where the only read is of the low part of what was stored (the
   stored expression is truncated), or a wider load that is immediately truncated back to the width
   of the store (``v0 = x; v1 = 0; ... (int)*(long long *)&v0``);
@@ -59,13 +63,14 @@ class _GiveUp(Exception):
 class _Facts:
     """What a statement (or an expression) reads and writes."""
 
-    __slots__ = ("stack_reads", "other_loads", "regs", "tmps", "calls", "escapes", "nodes")
+    __slots__ = ("stack_reads", "other_loads", "regs", "tmps", "tmp_nodes", "calls", "escapes", "nodes")
 
     def __init__(self):
         self.stack_reads: List[Tuple[int, int, object]] = []  # (offset, size, Load object)
         self.other_loads = 0
         self.regs: Set[Tuple[int, int]] = set()  # (reg_offset, size)
         self.tmps: Set[int] = set()
+        self.tmp_nodes: List[Expr.Tmp] = []
         self.calls = 0
         self.escapes: Set[int] = set()
         self.nodes = 0
@@ -83,6 +88,7 @@ def _walk(expr, facts: _Facts) -> None:
         raise _GiveUp("pointer relative to a base other than the stack: %s" % (expr,))
     if isinstance(expr, Expr.Tmp):
         facts.tmps.add(expr.tmp_idx)
+        facts.tmp_nodes.append(expr)
         return
     if isinstance(expr, Expr.Register):
         facts.regs.add((expr.reg_offset, expr.size))
@@ -233,6 +239,14 @@ class _Function:
                     for byte in range(off, off + size):
                         self.reads_by_byte[byte].append(rec)
         self.lowest_escape = min(escapes) if escapes else None
+        self.tmp_writers: Dict[int, int] = defaultdict(int)
+        self.tmp_reads: Dict[int, List[Tuple[object, int, Expr.Tmp]]] = defaultdict(list)
+        for block in self.blocks:
+            for idx, info in enumerate(self.infos[block]):
+                for t in info.tmp_writes:
+                    self.tmp_writers[t] += 1
+                for node in info.facts.tmp_nodes:
+                    self.tmp_reads[node.tmp_idx].append((block, idx, node))
 
     def private(self, off: int, size: int) -> bool:
         if off + size > 0:
@@ -270,6 +284,9 @@ def _movable(fn: _Function, block, i: int, j: int, expr_facts: _Facts) -> bool:
             w_off, w_size = info.stack_write
             if any(_overlap(off, size, w_off, w_size) for off, size, _ in expr_facts.stack_reads):
                 return False
+            if expr_facts.other_loads and not fn.private(w_off, w_size):
+                # a load through a pointer may read any slot whose address is known outside
+                return False
         if info.reg_writes and any(_regs_overlap(r, w) for r in expr_facts.regs for w in info.reg_writes):
             return False
         if info.tmp_writes & expr_facts.tmps:
@@ -282,6 +299,88 @@ def _no_write_between(fn: _Function, block, i: int, j: int, off: int, size: int)
         w = fn.infos[block][k].stack_write
         if w is not None and _overlap(off, size, w[0], w[1]):
             return False
+    return True
+
+
+def _reads_until_overwritten(fn: _Function, block, i: int, off: int, size: int):
+    """
+    Follow the value stored in stack bytes [off, off+size) by statement `i` down the block.
+
+    :return: None if the block does not overwrite all of those bytes after `i` (the value may leave the block),
+             otherwise the list of reads (statement index, offset, size, Load) that can see the value: those up
+             to and including the overwriting statement, whose own operands are read before it writes.
+    """
+    infos = fn.infos[block]
+    found = []
+    for k in range(i + 1, len(infos)):
+        info = infos[k]
+        for r_off, r_size, load in info.facts.stack_reads:
+            if _overlap(off, size, r_off, r_size):
+                found.append((k, r_off, r_size, load))
+        w = info.stack_write
+        if w is not None and w[0] <= off and off + size <= w[0] + w[1]:
+            return found
+    return None
+
+
+def _tmp_reads_until_reassigned(fn: _Function, block, i: int, tmp_idx: int):
+    """The same for a temporary: its reads up to and including the next assignment to it, or None."""
+    infos = fn.infos[block]
+    found = []
+    for k in range(i + 1, len(infos)):
+        info = infos[k]
+        found += [(k, node) for node in info.facts.tmp_nodes if node.tmp_idx == tmp_idx]
+        if tmp_idx in info.tmp_writes:
+            return found
+    return None
+
+
+def _forward_tmp(fn: _Function, block, i: int) -> bool:
+    """Forward the temporary assigned by statement `i` into its only reader.  Returns True on a rewrite."""
+    stmts = block.statements
+    stmt = stmts[i]
+    info = fn.infos[block][i]
+    t = stmt.dst.tmp_idx
+    src = stmt.src
+    if info.facts.calls or getattr(src, "bits", None) != stmt.dst.bits:
+        return False
+
+    local = _tmp_reads_until_reassigned(fn, block, i, t)
+    if local is not None:
+        if not local:
+            # reassigned before anything read it
+            block.statements = stmts[:i] + stmts[i + 1:]
+            return True
+        if len(local) != 1:
+            return False
+        j, node = local[0]
+    else:
+        reads = fn.tmp_reads.get(t, [])
+        if fn.tmp_writers.get(t, 0) != 1 or len(reads) != 1:
+            return False
+        r_block, j, node = reads[0]
+        if r_block is not block or j <= i:
+            return False
+    if node.bits != src.bits or not _movable(fn, block, i, j, info.facts):
+        return False
+    try:
+        replaced, new_stmt = stmts[j].replace(node, src)
+    except Exception:  # pylint:disable=broad-except
+        return False
+    if not replaced or new_stmt is None:
+        return False
+    try:
+        after = _stmt_info(new_stmt)
+    except _GiveUp:
+        return False
+    # the reader must not read the temporary any more, except where the forwarded expression itself does
+    inside = sum(1 for n in info.facts.tmp_nodes if n.tmp_idx == t)
+    if sum(1 for n in after.facts.tmp_nodes if n.tmp_idx == t) != inside:
+        return False
+    new_list = list(stmts)
+    new_list[j] = new_stmt
+    del new_list[i]
+    block.statements = new_list
     return True
 
 
@@ -440,6 +539,11 @@ def _one_round(graph) -> int:
         infos = fn.infos[block]
         for i, stmt in enumerate(stmts):
             info = infos[i]
+            if isinstance(stmt, Stmt.Assignment) and isinstance(stmt.dst, Expr.Tmp):
+                if _forward_tmp(fn, block, i):
+                    changed += 1
+                    break
+                continue
             if info.stack_write is None or not isinstance(stmt, Stmt.Store):
                 continue
             off, size = info.stack_write
@@ -448,7 +552,14 @@ def _one_round(graph) -> int:
             data = stmt.data
             if getattr(data, "bits", None) != size * 8:
                 continue
-            reads = fn.reads_of(off, size)
+
+            # which reads can see this value?  if the block overwrites the slot further down, only the ones
+            # up to there; otherwise every read of the slot in the function
+            local = _reads_until_overwritten(fn, block, i, off, size)
+            if local is not None:
+                reads = [(block, j, r_off, r_size, load) for j, r_off, r_size, load in local]
+            else:
+                reads = fn.reads_of(off, size)
 
             # dead store
             if not reads:
@@ -479,7 +590,7 @@ def _one_round(graph) -> int:
             elif r_size > size and load.endness == "Iend_LE":
                 # the wider read must be cut back to exactly what was stored, and be the only read of
                 # everything it covers
-                if not fn.private(r_off, r_size) or len(fn.reads_of(r_off, r_size)) != 1:
+                if local is not None or not fn.private(r_off, r_size) or len(fn.reads_of(r_off, r_size)) != 1:
                     continue
                 old = _find_truncation(stmts[j], load)
                 if old is None or old.to_bits != size * 8:
@@ -518,3 +629,21 @@ def forward_stack_temps(graph, arch=None) -> int:
     except _GiveUp as ex:
         _l.debug("Stack temporaries were not forwarded: %s", ex)
     return total
+
+
+def simplify_merged_logic(graph, project=None, kb=None, func_addr=None) -> None:
+    """
+    Forwarding joins expressions that were spread over several scratch slots, after the last round of
+    peephole simplification has run.  Give the bitwise rules one more look at the result: a VM's
+    NOR-encoded ``a ^ b`` only becomes one expression here.
+    """
+    # imported here: the peephole package imports the decompiler package
+    from .peephole_optimizations.bitwise_canonicalization import BitwiseCanonicalization  # pylint:disable=import-outside-toplevel
+    from .peephole_optimizations.remove_redundant_negations import RemoveRedundantNegations  # pylint:disable=import-outside-toplevel
+    from .utils import peephole_optimize_exprs  # pylint:disable=import-outside-toplevel
+
+    opts = [cls(project, kb, func_addr) for cls in (BitwiseCanonicalization, RemoveRedundantNegations)]
+    for block in graph.nodes():
+        if getattr(block, "statements", None):
+            peephole_optimize_exprs(block, opts)
+

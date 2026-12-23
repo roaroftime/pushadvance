@@ -907,6 +907,10 @@ class SimEnginePropagatorAIL(
             else:
                 new_value = o_value.value
 
+        if o_value is None:
+            # the operand is of a kind this engine has no handler for: keep the expression as it is
+            return PropValue.from_value_and_details(new_value, expr.size, expr, self._codeloc())
+
         o_expr = o_value.one_expr
         o_defat = o_value.one_defat
         if o_expr is not None:
@@ -1522,6 +1526,30 @@ class SimEnginePropagatorAIL(
             new_expr = Expr.BinaryOp(
                 expr.idx,
                 "LogicalAnd",
+                [
+                    o0_expr if o0_expr is not None else expr.operands[0],
+                    o1_expr if o1_expr is not None else expr.operands[1],
+                ],
+                expr.signed,
+                **expr.tags,
+            )
+        return PropValue.from_value_and_details(value, expr.size, new_expr, self._codeloc())
+
+    def _ail_handle_LogicalOr(self, expr: Expr.BinaryOp):
+        # there was a handler for LogicalAnd only; a LogicalOr (BitwiseOrToLogicalOr and the condition passes
+        # create them) made every enclosing expression handler fail on a None operand
+        o0_value = self._expr(expr.operands[0])
+        o1_value = self._expr(expr.operands[1])
+
+        value = self.state.top(expr.bits)
+        if o0_value is None or o1_value is None:
+            new_expr = expr
+        else:
+            o0_expr = o0_value.one_expr
+            o1_expr = o1_value.one_expr
+            new_expr = Expr.BinaryOp(
+                expr.idx,
+                "LogicalOr",
                 [
                     o0_expr if o0_expr is not None else expr.operands[0],
                     o1_expr if o1_expr is not None else expr.operands[1],
