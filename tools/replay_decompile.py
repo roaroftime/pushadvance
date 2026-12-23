@@ -28,6 +28,30 @@ import sys
 import time
 
 
+def _literal_with_names(expr: str, script_text: str):
+    """
+    Evaluate a literal that may mention names the script defines as plain numbers at top level
+    (``main_opts={'base_addr': IMAGE_BASE}`` with ``IMAGE_BASE = 0x400000`` further up).  {} if it cannot be done.
+    """
+    names = {}
+    for nm, value in re.findall(r"^([A-Za-z_]\w*)\s*=\s*(0[xX][0-9a-fA-F_]+|\d[\d_]*)\s*(?:#.*)?$", script_text, re.MULTILINE):
+        names[nm] = int(value.replace("_", ""), 0)
+
+    def ev(node):
+        if isinstance(node, ast.Dict):
+            return {ev(k): ev(v) for k, v in zip(node.keys, node.values)}
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [ev(e) for e in node.elts]
+        if isinstance(node, ast.Name) and node.id in names:
+            return names[node.id]
+        return ast.literal_eval(node)  # numbers, strings, True/False/None; ValueError for anything else
+
+    try:
+        return ev(ast.parse(expr.strip(), mode="eval").body)
+    except (ValueError, SyntaxError):
+        return {}
+
+
 def _project_args_from_script(sample_dir: str):
     """What the sample's script.py passes to its first angr.Project("./...") call and which default
     calling convention it sets: (binary name, main_opts, calling convention name or None)."""
@@ -44,10 +68,7 @@ def _project_args_from_script(sample_dir: str):
     main_opts = {}
     mo = re.search(r"main_opts\s*=\s*(\{[^}]*\})", text[m.end():end])
     if mo is not None:
-        try:
-            main_opts = ast.literal_eval(mo.group(1))
-        except (ValueError, SyntaxError):
-            main_opts = {}
+        main_opts = _literal_with_names(mo.group(1), text)
     cc = re.search(r"^proj\.factory\._default_cc\s*=\s*angr\.calling_conventions\.(\w+)", text, re.MULTILINE)
     return m.group(1), main_opts, cc.group(1) if cc else None
 
