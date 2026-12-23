@@ -259,6 +259,27 @@ overlap test, sweeping general-purpose registers) makes it fail.
     printf(&g_14001ad08, v2);
 ```
 
+### 6. `static_store_load_forwarding.py` — constants through global memory
+
+Themida keeps its VM context in the data section, so a block that needs the
+address of a string computes it as
+
+```
+STORE(0x7ff75452ef16) = 0x7d67
+printf(Load(0x7ff75452ef16) + 0x7ff7544f42a9)
+```
+
+The propagator forwards values through registers and stack slots but not
+through global memory, and the output read
+`g_7ff75452ef16 = 32103; printf(g_7ff75452ef16 + sub_7ff7544f42a9);`. Inside
+one block only straight-line order has to hold: a load whose bytes were all
+written with constants earlier in the block, with no call, no store through a
+pointer and no unknown statement in between, reads those constants (stack
+stores cannot alias a static address). The rule tracks the written bytes, so
+partial reads and reads spanning two stores work, in either endianness. Only
+constants are forwarded and the store itself stays; whether global memory is
+dead is not a peephole's call.
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
