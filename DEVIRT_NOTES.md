@@ -771,6 +771,10 @@ tools/dev.sh replay loop_vmp         # decompile only, ~1 minute
 tools/dev.sh run loop_vmp            # full pipeline (10–25 minutes for the small samples)
 ```
 
+`dev.sh` also mounts the vendored claripy file that differs from the one
+installed in the image (`claripy/frontend_mixins/model_cache_mixin.py`); a
+rebuilt image picks it up by itself.
+
 A full run spends nearly all its time recovering the control-flow graph and
 writes the decompiler's input to `decompiled_dump.json.gz`;
 `tools/replay_decompile.py` reloads that and runs only the decompiler. For the
