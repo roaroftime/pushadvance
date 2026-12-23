@@ -1,5 +1,3 @@
-extern char g_6c2140;
-
 int VM_1()
 {
     unsigned int *v0;  // [bp-0x394]
@@ -14,7 +12,7 @@ int VM_1()
 
     v9 = 3141592654 ^ &v5;
     GetModuleFileNameW(NULL, &v8, 0x100);
-    v11 = FindFirstFileW(&g_6c2140, &v6);
+    v11 = FindFirstFileW(L"*.exe", &v6);
     v0 = v11;
     if (v11 == -1)
     {

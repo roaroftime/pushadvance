@@ -1,8 +1,3 @@
-extern char g_4a2164;
-extern char g_4a2168;
-extern char g_4a217c;
-extern char g_4a218c;
-
 void VM_1()
 {
     unsigned int *v1;  // [bp-0x2fc]
@@ -43,11 +38,11 @@ void VM_1()
     v23 = v22;
     memset(&v16, NULL, 0xc8);
     recv(v23, &v16, 200, 0);
-    v24 = strcmp(&v16, &g_4a2164);
+    v24 = strcmp(&v16, "123");
     v1 = v23;
     if (!v24)
     {
-        send(v1, &g_4a217c, 13, 0);
+        send(v1, "Hai there! =)", 13, 0);
         v2 = 68;
         v6 = 0;
         v10 = 2;
@@ -57,11 +52,11 @@ void VM_1()
         v4 = 0;
         v3 = 0;
         v7 = 0;
-        CreateProcessA(NULL, &g_4a218c, NULL, NULL, 1, 0, NULL, NULL, &v2, &v11);
+        CreateProcessA(NULL, "cmd", NULL, NULL, 1, 0, NULL, NULL, &v2, &v11);
     }
     else
     {
-        send(v1, &g_4a2168, 16, 0);
+        send(v1, "Invalid Password", 16, 0);
         closesocket(v1);
     }
     security_check_cookie(3141592654);

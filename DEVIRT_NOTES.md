@@ -84,20 +84,20 @@ a VEX flag-helper call):
 
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
-| hunatcha_vmp | 104 | 36 | 3 | 0 |
-| just_if_dolphin_themida | 16 | 14 | 1 | 0 |
-| just_if_themida | 19 | 14 | 1 | 0 |
-| just_if_tiger_themida | 16 | 14 | 1 | 0 |
+| hunatcha_vmp | 104 | 32 | 3 | 0 |
+| just_if_dolphin_themida | 16 | 11 | 1 | 0 |
+| just_if_themida | 19 | 11 | 1 | 0 |
+| just_if_tiger_themida | 16 | 11 | 1 | 0 |
 | just_if_ultra_vmp | 169 | 16 | 5 | 1 |
 | just_if_vmp | 20 | 16 | 2 | 1 |
-| loop_themida | 15 | 15 | 1 | 0 |
-| loop_ultra_vmp | 111 | 16 | 4 | 0 |
-| loop_vmp | 108 | 16 | 4 | 0 |
-| netsky1_vmp | 222 | 146 | 8 | 0 |
-| newstar_backdoor_vmp | 46 | 69 | 1 | 0 |
-| newstar_infect_ultra_vmp | 81 | 35 | 7 | 0 |
-| newstar_infect_vmp | 82 | 35 | 7 | 0 |
-| smt_no_solve_vmp | 133 | 26 | 4 | 0 |
+| loop_themida | 15 | 13 | 1 | 0 |
+| loop_ultra_vmp | 111 | 14 | 4 | 0 |
+| loop_vmp | 108 | 14 | 4 | 0 |
+| netsky1_vmp | 222 | 106 | 8 | 0 |
+| newstar_backdoor_vmp | 46 | 64 | 1 | 0 |
+| newstar_infect_ultra_vmp | 81 | 33 | 7 | 0 |
+| newstar_infect_vmp | 82 | 33 | 7 | 0 |
+| smt_no_solve_vmp | 133 | 21 | 4 | 0 |
 
 `newstar_backdoor_vmp` is longer than upstream's because it now contains the
 twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
@@ -108,8 +108,10 @@ the frontier list).
 `netsky1_vmp` (a process killer: enumerate processes, compare the module name,
 terminate) is the first of the larger samples; all eight of its branch
 conditions, which upstream printed as flag-helper expressions up to 4,000
-characters long, are now `if (v13 >= v17)`, `if (v33)`, `if ((int)v2)` and so
-on. It needs 68 minutes and more than 2.7 GB.
+characters long, are now `if (v13 >= v17)`, `if (!v36)`, `if (!(int)v2)` and
+so on, its five `return` statements are five `return` statements again, and
+the strings it passes around are strings (`LoadLibraryA("Psapi.dll")`,
+`strcpy(&v23, "Unknown")`). It needs 68 minutes and more than 2.7 GB.
 
 The rest of the larger samples need more memory than the 8 GB VM they were run
 in here. With a 7 GB cap, `newstar_backdoor_ultra_vmp` was killed after 11
@@ -262,7 +264,11 @@ visible, and does four things:
 * the same where the read and the store differ in width: a read of the low
   part of what was stored (the stored expression is truncated), or a wider
   load immediately truncated back to the stored width (`v0 = x; v1 = 0; …
-  (int)*(long long *)&v0`);
+  (int)*(long long *)&v0`), or a wider load whose upper part was stored as
+  zero just before — a VM widens a 32-bit value by pushing it and a zero and
+  popping 64 bits, so `aiPID[i]` in `netsky1_vmp` read
+  `v5 = v13; v6 = 0; … *((int *)&(&v22)[4 * *((long long *)&v5)])` and is now
+  `*((int *)&(&v22)[4 * v13])`;
 * a copy between two locations that already hold the same value. A VM saves
   the native registers into its context before a call and restores them
   afterwards; in a loop the chain of copies closes,
@@ -429,6 +435,117 @@ the double width never matters, and the two halves are the ordinary
 single-width `n / 10` and `n % 10`. Only the unsigned form with a provably
 zero high half is rewritten.
 
+Compiled code often wants fewer bits than the division has:
+`cProcesses = iCbneeded / sizeof(DWORD)` in `netsky1_vmp` is a 64-bit `div` on
+zero-extended 32-bit operands whose result is truncated again, printed as
+`(0 CONCAT *((int *)&v16)) /m 4`. When the dividend is the zero extension of
+an M-bit value and the divisor fits in M bits, so do quotient and remainder,
+and the whole thing is the M-bit operation.
+
+### 10. `rep_string_loops.py` — `rep movs` / `rep stos`
+
+VEX lifts a `rep`-prefixed string instruction to a block that jumps to itself:
+`if (rcx == 0) goto next; rcx -= 1; *rdi = *rsi; rdi += 1; rsi += 1`. Compilers
+use them to initialise local arrays — `char szToTermUpper[MAX_PATH] =
+"NOTEPAD.EXE";` in `netsky1_vmp` is one `rep movsb` for the string and one
+`rep stosb` for the zeroes behind it. The loop form does not survive the
+decompiler: the store goes through a register, the array is only ever read by
+the callee it is handed to, dead-store removal deletes the store, and the
+output (upstream's reference too) had
+
+```c
+for (v26 = 11; v26; v26 -= 1);
+for (v27 = 247; v27; v27 -= 1);
+...
+v37 = strcmp(v36, &v24);          /* v24 is never written */
+```
+
+The clinic now rewrites such a block, right after call sites are made, into
+`memcpy(rdi, rsi, rcx * size)` or `memset(rdi, value, rcx * size)` followed by
+the final values of the three registers. As a call the instruction keeps its
+meaning by construction: the destination is an argument, so the array counts
+as handed out, and the stores that initialise the rest of it are kept by the
+rule described under "dead-store removal" below. Only the forward direction is
+matched, `rep stos` of wider elements only for a repeated byte, and a block
+containing anything else is left alone. The test runs every conversion and its
+loop on a small machine and compares memory and registers; fourteen planted
+bugs in the matcher are all caught (a fifteenth is an equivalent mutant).
+
+The front end hands the first iteration over already executed — a plain store
+in front of a loop that does the rest — so the array initialisation arrived as
+`v24 = 78; memcpy(&v25, &g_14000e311, 11); v26 = 0; memset(&v27, 0, 247);`.
+Just before variables are recovered, when the arguments have become
+constants, a constant store that directly precedes such a call, writes the
+element right below its destination, and writes what the call would have
+written there (the fill byte; for a copy, the bytes right below the source in
+a read-only part of the image) is put back into the call:
+
+```c
+memcpy(&v24, "NOTEPAD.EXE", 12);
+memset(&v25, 0, 248);
+```
+
+### 11. `string_literals.py` — strings without a CFG
+
+The code generator prints a pointer as a string literal when the CFG has
+classified the bytes it points to. A devirtualised function is decompiled
+without one — there is no recovered program around it — so every string in
+every sample came out as the address of an anonymous global:
+`printf(&g_7ff73d609310); scanf(&g_7ff73d609324, &v4);`. `string_at` reads the
+loaded image instead and accepts NUL-terminated printable ASCII and UTF-16LE
+(the `W` half of the Windows API). It is deliberately hard to please, because a
+wrong literal is worse than an address: the bytes must be data the program
+cannot write (a non-writable section; a raw memory dump has no sections and is
+accepted on content alone), and unless the callee's prototype says `char *`
+there must be at least four characters — in a 32-bit image based at 0x400000
+every pointer in a table is three printable bytes and a NUL.
+
+### 12. `return_duplication.py` — a `return` where the source has one
+
+Compilers emit one epilogue and jump to it from every `return`; in the AIL
+graph that is one block `return eax` with a predecessor per `return`
+statement, each ending in `eax = <value>; goto <return block>`. Structured as
+it stands, everything has to be funnelled to that block, which gives the
+deepest nesting possible. `netsky1_vmp` was six levels deep:
+
+```c
+if (!v29) { v39 = -1; }
+else {
+    ...
+    if (!v18 || !v19) { FreeLibrary(v15); v39 = -1; }
+    else {
+        ...
+                while (true) {
+                    if (v13 >= v17) { FreeLibrary(v15); v39 = 0; break; }
+                    else { ... }
+                }
+    }
+}
+return v39;
+```
+
+The decompiler has a pass for this (`EagerReturnsSimplifier`), but it works on
+the fresh AIL graph, where the return block of a devirtualised function is
+still the VM's whole exit sequence, and it does not run for functions without
+recorded end points — which a function assembled from a VM trace does not
+have. This pass runs on the final graph instead: a block that is nothing but a
+`return` is copied into each of its predecessors, and where the statement in
+front assigns the very register that is returned the two become
+`return <value>`. The same function is now flat, as in the source:
+
+```c
+v27 = LoadLibraryA("Psapi.dll");
+v15 = v27;
+if (!v27)
+    return -1;
+...
+if (!(v18 && v19))
+{
+    FreeLibrary(v15);
+    return -1;
+}
+```
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
@@ -525,6 +642,64 @@ zero high half is rewritten.
   lowest escaped address kept the flag words the VM pushes onto the frame's
   overhead area while the frame is set up and torn down (`hunatcha_vmp` went
   from 36 lines to 135).
+* **Adjacent conversions were folded even when they are a mask**
+  (`peephole_optimizations/remove_cascading_conversions.py`). Every
+  `Conv(b->c, Conv(a->b, x))` became `x` (if `a == c`) or `Conv(a->c, x)`.
+  That is right when the inner conversion widens, but a truncation followed by
+  an extension keeps only the low bits: `(unsigned long long)(unsigned int)x`
+  is `x & 0xffffffff`, and folding it to `x` silently drops the mask (or, for
+  a signed outer conversion, the sign extension of the low part). Those pairs
+  are now left alone, as is a sign extension followed by a zero extension;
+  the test checks all 256 combinations of widths and signs against evaluation.
+* **The same input gave different pseudocode from run to run.** Six replays
+  of `smt_no_solve_vmp` produced four different outputs: `unsigned long v4` or
+  `char v4`, `for (; v4; v4 /= 10)` or
+  `for (; *((long long *)&v4); v4 = *((long long *)&v4) / 10)`, and so on.
+  Four places took "the first" element of a set whose order follows memory
+  addresses (the sets hash class objects):
+  * the type solver (`analyses/typehoon/simple_solver.py`) popped its
+    constraints from a set, and neither its closure nor the bounds computed
+    from it are independent of the order; every iteration there is now in a
+    fixed order;
+  * a type variable equated with two constants kept whichever came last; the
+    wider one now wins;
+  * an expression that variable recovery offers several variables for was
+    linked to an arbitrary one (`clinic.py`) — a slot read as 8 bytes whose
+    address is also passed as `char *` has an 8-byte and a 1-byte variable;
+    the variable of the size being accessed is now preferred;
+  * among equally frequent candidate types the declared one was arbitrary
+    (`structured_codegen/c.py`); ties go to the wider type, then to the name.
+
+  Six replays are now byte-identical.
+* **Arguments of `printf`/`scanf` were all `int`**
+  (`analyses/decompiler/callsite_maker.py`). The number of variadic arguments
+  is read from the format string, but each got the type `int`, and an argument
+  expression is cut to the width of its type:
+  `scanf("%llu", (unsigned int)&v4)` — a truncated pointer. A `scanf` argument
+  is now a pointer, and for `printf` `%s`/`%p`/`%n` are pointers and the
+  `ll`/`j`/`z`/`t`/`I64` modifiers make a 64-bit integer.
+* **Loops with several exits lost their `break`s**
+  (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
+  function get synthetic addresses (one native handler runs for many virtual
+  instructions). The edges of the AIL graph are right and conditional jumps
+  are rewritten, but a block that just continues elsewhere may still end in
+  `Goto(<address of the original code>)`. The structurer turns the exits of a
+  loop into `break` by searching the body for the jump *whose target is the
+  loop successor*; it found none, dropped the edge, and the stale `goto` was
+  later removed as redundant. `netsky1_vmp` (upstream's reference as well)
+  read
+
+  ```c
+  while (true) {
+      if (v13 >= v17) { FreeLibrary(v15); v32 = 0; }     /* falls through */
+      else { ... v32 = -1; ... }
+  }
+  return v32;
+  ```
+
+  — a loop that can never end, where the source returns from five places. Jump
+  targets are now made to agree with the edges before structuring, and all
+  five exits end in `break`.
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever

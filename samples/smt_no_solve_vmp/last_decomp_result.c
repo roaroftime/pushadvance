@@ -1,17 +1,12 @@
-extern char g_7ff73d609310;
-extern char g_7ff73d609324;
-extern char g_7ff73d609338;
-extern char g_7ff73d609344;
-
 int VM_1()
 {
-    void* v3;  // [bp-0x28], Other Possible Types: unsigned long
+    void* v3;  // [bp-0x28]
     unsigned long v4;  // [bp-0x20], Other Possible Types: char
     unsigned long v5;  // [bp-0x18]
 
     v3 = 0;
-    printf(&g_7ff73d609310);
-    scanf(&g_7ff73d609324, (unsigned int)&v4);
+    printf("Enter a number: ");
+    scanf("%llu", &v4);
     for (; v4; v4 /= 10)
     {
         v5 = v3 * 32 + v3;
@@ -19,8 +14,8 @@ int VM_1()
         v3 ^= v3 >> 3;
     }
     if (v3 != 226292709949525)
-        printf(&g_7ff73d609344);
+        printf("Wrong!");
     else
-        printf(&g_7ff73d609338);
+        printf("Correct!");
     return 0;
 }

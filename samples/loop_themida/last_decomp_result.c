@@ -1,5 +1,3 @@
-extern char g_7ff71d86cf20;
-
 int VM_1()
 {
     unsigned int v0;  // [bp-0x18]
@@ -10,6 +8,6 @@ int VM_1()
     {
         v1 += 1;
     }
-    printf(&g_7ff71d86cf20, v1);
+    printf("The Number is %d\n", v1);
     return 0;
 }
