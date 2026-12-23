@@ -24,11 +24,16 @@ MOUNTS=(-v "$REPO:/work")
 for d in $DIRS; do
   MOUNTS+=(-v "$SRC/$d:$DST/$d:ro")
 done
-# the vendored claripy files that differ from the package installed in the image
+# the vendored claripy and ailment files that differ from the packages installed in the image
 CLARIPY_SRC="$REPO/pushan/claripy/claripy"
 CLARIPY_DST=/opt/pushan/lib/python3.12/site-packages/claripy
 for d in ${PUSHAN_DEV_CLARIPY:-frontend_mixins/model_cache_mixin.py}; do
   MOUNTS+=(-v "$CLARIPY_SRC/$d:$CLARIPY_DST/$d:ro")
+done
+AILMENT_SRC="$REPO/pushan/ailment/ailment"
+AILMENT_DST=/opt/pushan/lib/python3.12/site-packages/ailment
+for d in ${PUSHAN_DEV_AILMENT:-statement.py}; do
+  MOUNTS+=(-v "$AILMENT_SRC/$d:$AILMENT_DST/$d:ro")
 done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const

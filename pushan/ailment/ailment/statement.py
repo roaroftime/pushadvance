@@ -615,7 +615,9 @@ class Return(Statement):
                 replaced = True
                 new_ret_exprs.append(replaced_expr)
             else:
-                new_ret_exprs.append(old_expr)
+                # (this appended old_expr: every return value that did not contain the expression being
+                # replaced was overwritten with it)
+                new_ret_exprs.append(expr)
 
         if replaced:
             return True, Return(
