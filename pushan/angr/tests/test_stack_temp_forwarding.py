@@ -395,6 +395,213 @@ def test_statements_are_not_mutated():
     assert b.statements[0] is not use
 
 
+# --- differential fuzzing ------------------------------------------------------------------------
+#
+# Random three-block functions (entry -> loop body, run twice -> exit) are executed before and after
+# the pass by a small concrete interpreter.  Everything the outside world can see must be identical:
+# the arguments of every call and the memory behind the pointers passed to it, every store through
+# a pointer, every branch condition, the returned values and the general purpose registers at the
+# return.
+
+import os
+import random
+
+BASE = 0x7FFF_0000_0000
+ESCAPED = (-0x40, -0x3c, -0x38)
+PRIVATE = (-0x200, -0x1fc, -0x1f8, -0x1f4, -0x1f0, -0x1e8)
+M64 = (1 << 64) - 1
+
+
+def _noise(seed, addr):
+    return (addr * 0x9E3779B97F4A7C15 + seed * 0xC2B2AE3D27D4EB4F + 0x165667B19E3779F9) >> 23 & 0xFF
+
+
+class _Machine:
+    def __init__(self, seed, abi_regs):
+        self.seed, self.abi_regs = seed, abi_regs
+        self.mem, self.regs, self.tmps, self.trace, self.ncalls = {}, {}, {}, [], 0
+
+    def rd(self, addr, size):
+        return sum(self.mem.get(addr + i, _noise(self.seed, addr + i)) << (8 * i) for i in range(size))
+
+    def wr(self, addr, size, value):
+        for i in range(size):
+            self.mem[addr + i] = (value >> (8 * i)) & 0xFF
+
+    def ev(self, e):
+        mask = (1 << e.bits) - 1
+        if isinstance(e, Const):
+            return e.value & mask
+        if isinstance(e, StackBaseOffset):
+            return (BASE + e.offset) & mask
+        if isinstance(e, Register):
+            return self.regs.get(e.reg_offset, _noise(self.seed, e.reg_offset) * 0x0101010101010101) & mask
+        if isinstance(e, Tmp):
+            return self.tmps.get(e.tmp_idx, 0) & mask
+        if isinstance(e, Load):
+            return self.rd(self.ev(e.addr), e.size)
+        if isinstance(e, Convert):
+            return self.ev(e.operand) & mask
+        if isinstance(e, BinaryOp):
+            x, y = self.ev(e.operands[0]), self.ev(e.operands[1])
+            if e.op == "Add":
+                return (x + y) & mask
+            if e.op == "Sub":
+                return (x - y) & mask
+            if e.op == "And":
+                return x & y
+            if e.op == "Or":
+                return x | y
+            if e.op == "Xor":
+                return x ^ y
+            if e.op == "CmpNE":
+                return int(x != y)
+        raise AssertionError("interpreter: " + type(e).__name__)
+
+    def run(self, stmt):
+        if isinstance(stmt, Store):
+            value = self.ev(stmt.data)
+            addr = self.ev(stmt.addr)
+            if not isinstance(stmt.addr, StackBaseOffset):
+                self.trace.append(("store", addr, stmt.size, value))
+            self.wr(addr, stmt.size, value)
+        elif isinstance(stmt, Assignment):
+            value = self.ev(stmt.src)
+            if isinstance(stmt.dst, Tmp):
+                self.tmps[stmt.dst.tmp_idx] = value
+            else:
+                self.regs[stmt.dst.reg_offset] = value
+        elif isinstance(stmt, Call):
+            self.ncalls += 1
+            args = [self.ev(a) for a in stmt.args]
+            seen = []
+            for n, a in enumerate(args):
+                if BASE - 0x1000 <= a < BASE:  # a pointer into the frame: the callee reads and writes behind it
+                    seen.append(self.rd(a, 16))
+                    self.wr(a, 8, (self.ncalls * 0x1234567 + n * 0x89ABCDEF + self.seed) & M64)
+            self.trace.append(("call", tuple(args), tuple(seen)))
+            if stmt.ret_expr is not None:
+                self.regs[stmt.ret_expr.reg_offset] = (self.ncalls * 0x51ED270B + self.seed) & M64
+        elif isinstance(stmt, ConditionalJump):
+            self.trace.append(("branch", self.ev(stmt.condition)))
+        elif isinstance(stmt, Return):
+            self.trace.append(("return", tuple(self.ev(e) for e in stmt.ret_exprs)))
+            # what the caller can see besides: the general purpose registers
+            self.trace.append(("abi", tuple(self.regs.get(r) for r in self.abi_regs)))
+        else:
+            raise AssertionError("interpreter: " + type(stmt).__name__)
+
+
+class _Gen:
+    def __init__(self, rng, arch):
+        self.r = rng
+        self.rax, self.rbx, self.d = (arch.registers[n][0] for n in ("rax", "rbx", "d"))
+
+    def reg(self, off):
+        return Register(next(_ids), None, off, 64)
+
+    def slot(self, pool, size):
+        return self.r.choice([o for o in pool if o % size == 0])
+
+    def expr(self, bits, depth=0):
+        r = self.r
+        k = r.randrange(12 if depth < 3 else 6)
+        if k == 0:
+            return c(r.choice([0, 1, 5, 0x400, 0xFFFFFFFF]) & ((1 << bits) - 1), bits)
+        if k in (1, 2, 3):
+            return ld(self.slot(PRIVATE, bits // 8), bits // 8)
+        if k == 4:
+            return ld(self.slot(ESCAPED, bits // 8) if bits == 32 else -0x40, bits // 8)
+        if k == 5:
+            src = r.choice([self.reg(self.rax), self.reg(self.rbx), self.reg(self.d), Tmp(next(_ids), None, r.randrange(3), 64),
+                            Load(next(_ids), self.reg(self.rbx), 8, "Iend_LE")])
+            return src if bits == 64 else Convert(next(_ids), 64, 32, False, src)
+        if k == 6:
+            return Convert(next(_ids), 64, 32, False, self.expr(64, depth + 1)) if bits == 32 else \
+                Convert(next(_ids), 32, 64, False, self.expr(32, depth + 1))
+        op = r.choice(["Add", "Sub", "And", "Or", "Xor"])
+        return BinaryOp(next(_ids), op, [self.expr(bits, depth + 1), self.expr(bits, depth + 1)], False, bits=bits)
+
+    def stmt(self):
+        r = self.r
+        k = r.randrange(20)
+        size = r.choice([4, 4, 8])
+        if k < 10:
+            return st(self.slot(PRIVATE, size), self.expr(size * 8), size=size)
+        if k < 12:
+            return st(self.slot(ESCAPED, size) if size == 4 else -0x40, self.expr(size * 8), size=size)
+        if k == 12:
+            return Assignment(next(_ids), self.reg(r.choice([self.rax, self.rbx])), self.expr(64))
+        if k == 13:
+            return Assignment(next(_ids), self.reg(self.rbx), sb(-0x40))
+        if k == 14:
+            return Assignment(next(_ids), self.reg(self.d), self.expr(64))
+        if k in (15, 16):
+            return Assignment(next(_ids), Tmp(next(_ids), None, r.randrange(3), 64), self.expr(64))
+        if k == 17:
+            return Store(next(_ids), self.reg(self.rbx), self.expr(size * 8), size, "Iend_LE")
+        args = [r.choice([self.expr(64), self.expr(32), sb(-0x40)]) for _ in range(r.randrange(3))]
+        return Call(next(_ids), Const(next(_ids), None, 0x401000, 64), calling_convention=CC, args=args,
+                    ret_expr=self.reg(self.rax) if r.randrange(2) else None)
+
+    def function(self):
+        r = self.r
+        body = lambda: [self.stmt() for _ in range(r.randrange(2, 9))]
+        cond = BinaryOp(next(_ids), "CmpNE", [self.expr(32), c(0)], False, bits=1)
+        return graph(
+            body(),
+            body() + [ConditionalJump(next(_ids), cond, Const(next(_ids), None, 0x1100, 64),
+                                      Const(next(_ids), None, 0x1200, 64))],
+            body() + [Return(next(_ids), [self.expr(32), self.expr(64)])],
+            edges=[(0, 1), (1, 1), (1, 2)],
+        )
+
+
+def _execute(blocks, seed, abi_regs):
+    m = _Machine(seed, abi_regs)
+    for b in (blocks[0], blocks[1], blocks[1], blocks[2]):
+        for stmt in b.statements:
+            m.run(stmt)
+    return m.trace
+
+
+def _run_fuzz(seed, programs):
+    arch = _amd64()
+    rng = random.Random(seed)
+    gen = _Gen(rng, arch)
+    rewritten = removed = 0
+    for n in range(programs):
+        g, blocks = gen.function()
+        before = [list(b.statements) for b in blocks]
+        expected = [_execute(blocks, s, (gen.rax, gen.rbx)) for s in (1, 2, 3)]
+        k = forward_stack_temps(g, arch=arch)
+        if k:
+            rewritten += 1
+            removed += k
+        for s, want in zip((1, 2, 3), expected):
+            got = _execute(blocks, s, (gen.rax, gen.rbx))
+            if got != want:
+                lines = ["program %d of seed %d, machine seed %d" % (n, seed, s)]
+                for i, (old, b) in enumerate(zip(before, blocks)):
+                    lines.append("--- block %d before" % i)
+                    lines += ["    " + str(x) for x in old]
+                    lines.append("--- block %d after" % i)
+                    lines += ["    " + str(x) for x in b.statements]
+                first = next((i for i, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
+                lines.append("first difference at event %d: expected %r, got %r" % (
+                    first, want[first] if first < len(want) else None, got[first] if first < len(got) else None))
+                raise AssertionError("\n".join(lines))
+    return rewritten, removed
+
+
+def test_differential_fuzz():
+    programs = int(os.environ.get("STACK_FWD_FUZZ_PROGRAMS", "1500"))
+    seed = int(os.environ.get("STACK_FWD_FUZZ_SEED", "7"))
+    rewritten, removed = _run_fuzz(seed, programs)
+    print("    fuzz: %d programs, %d rewritten, %d statements removed" % (programs, rewritten, removed))
+    assert rewritten > programs // 4, "the fuzzer no longer exercises the pass"
+
+
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
@@ -405,6 +612,6 @@ if __name__ == "__main__":
             print("PASS " + fn.__name__)
         except AssertionError as e:
             failed += 1
-            print("FAIL " + fn.__name__ + "  " + str(e)[:300])
+            print("FAIL " + fn.__name__ + "  " + str(e)[:6000])
     print(f"\n{len(fns) - failed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

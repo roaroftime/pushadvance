@@ -237,6 +237,17 @@ anything the pass does not model (guarded stores, unknown statement kinds)
 makes it give up for the function. `decompiler.FORWARD_STACK_TEMPS = False`
 turns it off.
 
+`tests/test_stack_temp_forwarding.py` contains a differential fuzzer for it:
+random three-block functions (stores to private and escaped slots, loads
+through pointers, calls that read and write behind the pointers they are
+given, register and temporary assignments) are executed by a small interpreter
+before and after the pass, and everything observable from outside — call
+arguments and the memory behind them, stores through pointers, branch
+conditions, returned values, registers at the return — must be identical.
+Planting any of five bugs in the pass (ignoring an intervening write, moving
+an expression past something that changes it, ignoring escapes, a wrong
+overlap test, sweeping general-purpose registers) makes it fail.
+
 `loop_vmp` becomes
 
 ```c
