@@ -40,6 +40,7 @@ from .optimization_passes import get_default_optimization_passes, OptimizationPa
 from .peephole_optimizations import PeepholeOptimizationStmtBase, PeepholeOptimizationExprBase
 from .block_entry_sp import recover_block_entry_sp, entry_sp_init_values
 from .rep_string_loops import convert_rep_loops, absorb_peeled_iterations
+from .stack_cookie import remove_cookie_checks
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg import CFGModel
     from .decompilation_cache import DecompilationCache
@@ -308,6 +309,12 @@ class Clinic(Analysis):
         # Make call-sites
         self._update_progress(50.0, text="Making callsites")
         _, stackarg_offsets = self._make_callsites(ail_graph, stack_pointer_tracker=spt)
+
+        # the stack cookie check in front of every ret is not part of what the function does
+        try:
+            remove_cookie_checks(ail_graph, self.kb.functions)
+        except Exception:  # pylint:disable=broad-except
+            l.warning("Removing stack cookie checks failed; continuing without it.", exc_info=True)
 
         # rep movs / rep stos are lifted to blocks that loop on themselves; as calls they keep their meaning
         try:

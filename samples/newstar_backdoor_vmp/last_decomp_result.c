@@ -59,6 +59,5 @@ void VM_1()
         send(v1, "Invalid Password", 16, 0);
         closesocket(v1);
     }
-    security_check_cookie(3141592654);
     return;
 }

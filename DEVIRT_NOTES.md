@@ -94,9 +94,9 @@ a VEX flag-helper call):
 | loop_ultra_vmp | 111 | 14 | 4 | 0 |
 | loop_vmp | 108 | 14 | 4 | 0 |
 | netsky1_vmp | 222 | 106 | 8 | 0 |
-| newstar_backdoor_vmp | 46 | 64 | 1 | 0 |
-| newstar_infect_ultra_vmp | 81 | 33 | 7 | 0 |
-| newstar_infect_vmp | 82 | 33 | 7 | 0 |
+| newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
+| newstar_infect_ultra_vmp | 81 | 27 | 7 | 0 |
+| newstar_infect_vmp | 82 | 27 | 7 | 0 |
 | smt_no_solve_vmp | 133 | 21 | 4 | 0 |
 
 `newstar_backdoor_vmp` is longer than upstream's because it now contains the
@@ -545,6 +545,31 @@ if (!(v18 && v19))
     return -1;
 }
 ```
+
+### 13. `stack_cookie.py` — the `/GS` check
+
+MSVC stores `__security_cookie ^ <frame address>` in the frame on entry and
+passes it to `__security_check_cookie` in front of every `ret`; the check
+preserves all registers, so the function's return value is already in `eax`
+when it is called. The decompiler's own pass for this looks for the load of
+the cookie in the first block and a fixed statement sequence in front of the
+call; in a devirtualised function the VM executed that half, the pass finds
+nothing, and the check stayed in the output as a call that seems to *produce*
+the return value:
+
+```c
+v10 = 3141592654 ^ &v6;
+...
+v15 = security_check_cookie(3141592654);
+return v15;
+```
+
+The call itself is never virtualised, so it is simply deleted right after call
+sites are made. The value `eax` had before it reaches the `return` by the
+ordinary route, and the store of the cookie, which nothing reads any more, is
+removed as dead. `newstar_infect_vmp` now ends in `return v1;`, `v1` being the
+result of the last `FindNextFileW` — which is what the binary does: the
+source's `InfectExes` falls off its end without a `return`.
 
 ## Fixes to upstream behaviour found on the way
 

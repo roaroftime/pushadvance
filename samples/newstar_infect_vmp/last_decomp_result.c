@@ -1,33 +1,27 @@
 int VM_1()
 {
     unsigned int *v0;  // [bp-0x390]
-    char v6;  // [bp-0x360]
-    char v7;  // [bp-0x35c]
-    char v8;  // [bp-0x330]
-    char v9;  // [bp-0x10c]
-    unsigned int v10;  // [bp-0x8]
-    unsigned int *v12;  // eax
-    unsigned int v14;  // eax
-    unsigned int v15;  // eax
+    unsigned int v1;  // [bp-0x384]
+    char v3;  // [bp-0x35c]
+    char v4;  // [bp-0x330]
+    char v5;  // [bp-0x10c]
+    unsigned int *v7;  // eax
+    unsigned int v9;  // eax
 
-    v10 = 3141592654 ^ &v6;
-    GetModuleFileNameW(NULL, &v9, 0x100);
-    v12 = FindFirstFileW(L"*.exe", &v7);
-    v0 = v12;
-    if (v12 == -1)
-    {
-        security_check_cookie(v10 ^ &v6);
+    GetModuleFileNameW(NULL, &v5, 0x100);
+    v7 = FindFirstFileW(L"*.exe", &v3);
+    v0 = v7;
+    if (v7 == -1)
         return 1;
-    }
-    SetFileAttributesW(&v8, 128);
+    SetFileAttributesW(&v4, 128);
     while (true)
     {
-        CopyFileW(&v9, &v8, 0);
-        v14 = FindNextFileW(v0, &v7);
-        if (!v14)
+        CopyFileW(&v5, &v4, 0);
+        v9 = FindNextFileW(v0, &v3);
+        v1 = v9;
+        if (!v9)
             break;
-        SetFileAttributesW(&v8, 128);
+        SetFileAttributesW(&v4, 128);
     }
-    v15 = security_check_cookie(3141592654);
-    return v15;
+    return v1;
 }
