@@ -60,6 +60,7 @@ from .vm_condition_evaluation import VMConditionEvaluation, VMConditionSnapshot
 from .static_store_load_forwarding import StaticStoreLoadForwarding
 from .bitwise_canonicalization import BitwiseCanonicalization
 from .equality_with_offset import EqualityWithOffset
+from .divmod_of_zero_extended import DivModOfZeroExtended
 #from .inlined_strcpy import InlinedStrcpy
 #from .inlined_strcpy_consolidation import InlinedStrcpyConsolidation
 

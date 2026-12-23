@@ -17,7 +17,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_themida | Themida Fish | flag blob, loop body and `printf` argument missing | `for (v0 = 0; v0 < 5; v0 += 1) { v1 += 1; }` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
-| smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 28 lines, `for (; v4; v4 = v4 / 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v0 = v3 >> 3; v3 ^= v0; }` |
+| smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 = v4 / 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 40 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { …; if (!v14) break; … }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
@@ -362,6 +362,16 @@ same identity takes after an earlier rule has reordered the sum or turned
 `+ 0xffffffff` into `- 1`: `~(b + ~a)` and `~(~a - b) = a + b`. Together they
 turn the `INVALID_HANDLE_VALUE` test of `newstar_infect_vmp` from
 `~(~h - 1) == 0` into `h == 0xffffffff`.
+
+### 9. `divmod_of_zero_extended.py` — `/` and `%`
+
+x86 divides a double-width dividend and VEX models that faithfully, so
+`n / 10` and `n % 10` both come out of one `DivModU128to64(0:n, 10)`, quotient
+in the low half and remainder in the high half; the pseudocode read
+`(0 CONCAT v4) /m 10` and `(0 CONCAT v4) /m 10 >> 64`. With a zero high half
+the double width never matters, and the two halves are the ordinary
+single-width `n / 10` and `n % 10`. Only the unsigned form with a provably
+zero high half is rewritten.
 
 ## Fixes to upstream behaviour found on the way
 

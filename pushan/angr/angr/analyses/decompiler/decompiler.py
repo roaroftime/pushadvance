@@ -202,7 +202,11 @@ class Decompiler(Analysis):
         # forward single-use stack temporaries and drop stack stores nobody reads
         if FORWARD_STACK_TEMPS:
             try:
-                if forward_stack_temps(clinic.graph, arch=self.project.arch):
+                # forwarding joins expressions, the bitwise rules shorten them, and a shorter expression may
+                # have lost a read that kept another scratch slot alive
+                for _ in range(4):
+                    if not forward_stack_temps(clinic.graph, arch=self.project.arch):
+                        break
                     simplify_merged_logic(clinic.graph, self.project, self.kb, self.func.addr)
             except Exception:  # pylint:disable=broad-except
                 l.warning("Forwarding stack temporaries failed; continuing without it.", exc_info=True)
