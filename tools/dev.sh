@@ -24,12 +24,19 @@ MOUNTS=(-v "$REPO:/work")
 for d in $DIRS; do
   MOUNTS+=(-v "$SRC/$d:$DST/$d:ro")
 done
+# the vendored claripy files that differ from the package installed in the image
+CLARIPY_SRC="$REPO/pushan/claripy/claripy"
+CLARIPY_DST=/opt/pushan/lib/python3.12/site-packages/claripy
+for d in ${PUSHAN_DEV_CLARIPY:-frontend_mixins/model_cache_mixin.py}; do
+  MOUNTS+=(-v "$CLARIPY_SRC/$d:$CLARIPY_DST/$d:ro")
+done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const
        test_block_eval test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
        test_static_store_load_forwarding test_bitwise_canonicalization
        test_equality_with_offset test_propagator_logical_or test_call_defines_pointed_variable
-       test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie"
+       test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie
+       test_claripy_shared_weak_sets"
 
 cmd="${1:-}"
 [ $# -gt 0 ] && shift

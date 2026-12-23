@@ -703,6 +703,23 @@ source's `InfectExes` falls off its end without a `return`.
   `scanf("%llu", (unsigned int)&v4)` — a truncated pointer. A `scanf` argument
   is now a pointer, and for `printf` `%s`/`%p`/`%n` are pointers and the
   `ll`/`j`/`z`/`t`/`I64` modifiers make a 64-bit integer.
+* **Memory quadratic in the length of the traced path**
+  (`claripy/frontend_mixins/model_cache_mixin.py`). The front end keeps the
+  symbolic state of every block it has traced, and every state owns a solver.
+  A census of live objects while tracing `newstar_backdoor_ultra_vmp` (killed
+  at 7 GB after 11 minutes, 3,200 blocks) showed where the memory was: twelve
+  million weak references, a gigabyte, and another gigabyte of the sets that
+  hold them, all reachable as `SimState -> solver -> WeakSet`. claripy keeps
+  five caches of expressions whose solutions it has enumerated
+  (`_eval_exhausted`, `_min_exhausted`, …) as `WeakSet`s, and copying a solver
+  — which copying a state does — copied all five. They only grow along a
+  path, so N states held N copies of up to N entries each. The sets now share
+  structure: a copy freezes what has been gathered into a layer both go on
+  using, each keeps its later additions to itself, and layers are merged so
+  that there are logarithmically many. A path of 3,000 states adding two
+  entries each holds 36,000 references instead of nine million
+  (`tests/test_claripy_shared_weak_sets.py`, which also checks the replacement
+  against plain sets under random operations).
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual

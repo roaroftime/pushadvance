@@ -110,46 +110,126 @@ class ModelCache:
         return tuple(self.eval_ast(c, allow_unconstrained=allow_unconstrained) for c in asts)
 
 
+class _SharedWeakSet:
+    """
+    A set of weakly referenced objects whose copies share what they have in common.
+
+    The "exhausted" sets below are caches that only ever grow between two invalidations, and a solver is
+    copied every time a state is: a path of N states, each of which learns a few more facts, used to hold
+    N sets with 1, 2, ..., N entries' worth of weak references -- quadratic in the length of the path, and
+    every state that is kept alive (a CFG keeps them all) kept its whole copy.  Tracing a VM-protected
+    function of a few thousand blocks this was most of the memory of the process.
+
+    Here a copy freezes what the set has gathered so far into a layer that both sets go on to share, and
+    each keeps its later additions to itself.  Layers are merged so that their sizes at least double from
+    the newest to the oldest, which keeps their number logarithmic; a merged layer is a new object, and
+    whoever still shares the old ones is not affected.
+
+    Only what ModelCacheMixin needs is implemented: add, membership, clear, update, iteration, len, copy.
+    """
+
+    __slots__ = ("_own", "_layers")
+
+    def __init__(self, items=None):
+        self._own = None  # a weakref.WeakSet with the additions that are not shared yet
+        self._layers = ()  # frozen WeakSets, oldest first; nothing is ever added to one once it is here
+        if items is not None:
+            self.update(items)
+
+    def __contains__(self, item) -> bool:
+        if self._own is not None and item in self._own:
+            return True
+        for layer in self._layers:
+            if item in layer:
+                return True
+        return False
+
+    def add(self, item) -> None:
+        if item in self:
+            return
+        if self._own is None:
+            self._own = weakref.WeakSet()
+        self._own.add(item)
+
+    def update(self, other) -> None:
+        for item in list(other):
+            self.add(item)
+
+    def clear(self) -> None:
+        self._own = None
+        self._layers = ()
+
+    def __iter__(self):
+        if self._own is not None:
+            yield from list(self._own)
+        for layer in self._layers:
+            yield from list(layer)
+
+    def __len__(self) -> int:
+        return (len(self._own) if self._own is not None else 0) + sum(len(layer) for layer in self._layers)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def copy(self) -> "_SharedWeakSet":
+        if self._own is not None:
+            if len(self._own):
+                self._layers = self._merge(self._layers + (self._own,))
+            self._own = None
+        c = _SharedWeakSet()
+        c._layers = self._layers
+        return c
+
+    @staticmethod
+    def _merge(layers: tuple) -> tuple:
+        layers = list(layers)
+        while len(layers) >= 2 and len(layers[-2]) < 2 * len(layers[-1]):
+            merged = weakref.WeakSet(layers[-2])
+            merged.update(layers[-1])
+            layers[-2:] = [merged]
+        return tuple(layers)
+
+
 class ModelCacheMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._models = set()
         self._exhausted = False
-        self._eval_exhausted = weakref.WeakSet()
-        self._max_exhausted = weakref.WeakSet()
-        self._min_exhausted = weakref.WeakSet()
-        self._max_signed_exhausted = weakref.WeakSet()
-        self._min_signed_exhausted = weakref.WeakSet()
+        self._eval_exhausted = _SharedWeakSet()
+        self._max_exhausted = _SharedWeakSet()
+        self._min_exhausted = _SharedWeakSet()
+        self._max_signed_exhausted = _SharedWeakSet()
+        self._min_signed_exhausted = _SharedWeakSet()
 
     def _blank_copy(self, c):
         super()._blank_copy(c)
         c._models = set()
         c._exhausted = False
-        c._eval_exhausted = weakref.WeakSet()
-        c._max_exhausted = weakref.WeakSet()
-        c._min_exhausted = weakref.WeakSet()
-        c._max_signed_exhausted = weakref.WeakSet()
-        c._min_signed_exhausted = weakref.WeakSet()
+        c._eval_exhausted = _SharedWeakSet()
+        c._max_exhausted = _SharedWeakSet()
+        c._min_exhausted = _SharedWeakSet()
+        c._max_signed_exhausted = _SharedWeakSet()
+        c._min_signed_exhausted = _SharedWeakSet()
 
     def _copy(self, c):
         super()._copy(c)
         c._models = set(self._models)
         c._exhausted = self._exhausted
-        c._eval_exhausted = weakref.WeakSet(self._eval_exhausted)
-        c._max_exhausted = weakref.WeakSet(self._max_exhausted)
-        c._min_exhausted = weakref.WeakSet(self._min_exhausted)
-        c._max_signed_exhausted = weakref.WeakSet(self._max_signed_exhausted)
-        c._min_signed_exhausted = weakref.WeakSet(self._min_signed_exhausted)
+        c._eval_exhausted = self._eval_exhausted.copy()
+        c._max_exhausted = self._max_exhausted.copy()
+        c._min_exhausted = self._min_exhausted.copy()
+        c._max_signed_exhausted = self._max_signed_exhausted.copy()
+        c._min_signed_exhausted = self._min_signed_exhausted.copy()
 
     def __setstate__(self, base_state):
         super().__setstate__(base_state)
         self._models = set()
         self._exhausted = False
-        self._eval_exhausted = weakref.WeakSet()
-        self._max_exhausted = weakref.WeakSet()
-        self._min_exhausted = weakref.WeakSet()
-        self._max_signed_exhausted = weakref.WeakSet()
-        self._min_signed_exhausted = weakref.WeakSet()
+        self._eval_exhausted = _SharedWeakSet()
+        self._max_exhausted = _SharedWeakSet()
+        self._min_exhausted = _SharedWeakSet()
+        self._max_signed_exhausted = _SharedWeakSet()
+        self._min_signed_exhausted = _SharedWeakSet()
 
     #
     # Model cleaning
