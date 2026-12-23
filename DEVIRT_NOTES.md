@@ -76,6 +76,38 @@ Everything here is sound by construction: a pass rewrites only what it can
 prove equivalent and otherwise leaves the code alone. Binary-free tests live in
 `pushan/angr/tests/` (run them with `tools/dev.sh test`).
 
+## Numbers
+
+`tools/results_table.sh` compares every reference output this fork has
+regenerated with upstream's (lines of pseudocode, and lines that still contain
+a VEX flag-helper call):
+
+| sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
+| --- | ---: | ---: | ---: | ---: |
+| hunatcha_vmp | 104 | 36 | 3 | 0 |
+| just_if_dolphin_themida | 16 | 14 | 1 | 0 |
+| just_if_themida | 19 | 14 | 1 | 0 |
+| just_if_tiger_themida | 16 | 14 | 1 | 0 |
+| just_if_ultra_vmp | 169 | 16 | 5 | 1 |
+| just_if_vmp | 20 | 16 | 2 | 1 |
+| loop_themida | 15 | 15 | 1 | 0 |
+| loop_ultra_vmp | 111 | 16 | 4 | 0 |
+| loop_vmp | 108 | 16 | 4 | 0 |
+| newstar_backdoor_vmp | 46 | 69 | 1 | 0 |
+| newstar_infect_ultra_vmp | 81 | 35 | 7 | 0 |
+| newstar_infect_vmp | 82 | 35 | 7 | 0 |
+| smt_no_solve_vmp | 133 | 26 | 4 | 0 |
+
+`newstar_backdoor_vmp` is longer than upstream's because it now contains the
+fifteen assignments that initialise the `sockaddr` and `STARTUPINFO`
+structures, which upstream's output had dropped. The two flag-helper lines
+that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
+the frontier list).
+
+The larger samples of the dataset need more memory than the 8 GB VM they were
+run in here: `netsky1_vmp`, `newstar_backdoor_ultra_vmp` and the Themida
+builds of the malware samples were killed at caps between 2.7 and 4.4 GB.
+
 ## The pieces
 
 All passes are in
@@ -536,6 +568,9 @@ instead of two. The passes add no measurable time (62 s with, 62 s without, on
   `goto`.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
-* The larger samples (`huffman`, `netsky1`, `curl`, …) have not been re-run on
-  this fork yet; they take hours each.
+* The larger samples (`huffman`, `netsky1`, `curl`, …) have not been
+  regenerated on this fork yet; they take hours each and several gigabytes.
+* Copies of a value through a callee-saved register and a scratch slot that
+  cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
+  removed when they close a cycle.
 * EazFuscator (.NET IL virtualization) needs a different front end entirely.
