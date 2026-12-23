@@ -23,6 +23,7 @@ from .decompilation_cache import DecompilationCache
 from .utils import remove_labels
 from .sequence_walker import SequenceWalker
 from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic, callee_saved_register_ranges
+from .jump_targets import retarget_jumps_to_successors
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -213,6 +214,9 @@ class Decompiler(Analysis):
                     simplify_merged_logic(clinic.graph, self.project, self.kb, self.func.addr)
             except Exception:  # pylint:disable=broad-except
                 l.warning("Forwarding stack temporaries failed; continuing without it.", exc_info=True)
+
+        # the structurer finds the exits of a loop by the targets of its jumps, so they must match the edges
+        retarget_jumps_to_successors(clinic.graph)
 
         # structuring must not depend on the order in which earlier passes happened to touch the blocks
         clinic.graph = canonicalize_graph_order(clinic.graph)
