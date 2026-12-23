@@ -20,6 +20,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | newstar_backdoor_vmp (real malware, 32-bit) | VMProtect | 46 lines, ~900-char condition, `sockaddr` and `STARTUPINFO` initialisation missing | `sa` and `si` fields assigned as in the source (`v12 = 2; v13 = htons(1234); … v2 = 68; v5 = 257; …`), `if (!strcmp(…))` |
 | smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 /= 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 35 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … }` |
+| newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 35 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
 Each matches the original source (`if (input == 5) … else …`,
