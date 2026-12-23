@@ -464,6 +464,86 @@ def test_temporary_with_one_reader():
     assert isinstance(b.statements[-1], Return)
 
 
+# --- copies that put a value back where it already is ---------------------------------------------
+
+ESI, EAX, ECX = (40, 8), (16, 8), (24, 8)   # stand-ins: one callee-saved register, two caller-saved ones
+
+
+def _r(reg):
+    return Register(next(_ids), None, reg[0], reg[1] * 8)
+
+
+def _copy_loop(clobber_between=None):
+    """v0 = h;  while (...) { esi = v0; f(); eax = g(esi); v2 = esi; if (!eax) break; f(); v0 = v2; }  return v0"""
+    V0, V2 = -0x390, -0x380
+    entry = [st(V0, _r(EAX), size=8)]
+    head = [
+        Assignment(next(_ids), _r(ESI), ld(V0, 8)),
+        call(),
+        Call(next(_ids), Const(next(_ids), None, 0x402000, 64), calling_convention=CC, args=[_r(ESI)], ret_expr=_r(EAX)),
+        st(V2, _r(ESI), size=8),
+        ConditionalJump(next(_ids), BinaryOp(next(_ids), "CmpNE", [_r(EAX), c(0, 64)], False, bits=1),
+                        Const(next(_ids), None, 0x1200, 64), Const(next(_ids), None, 0x1300, 64)),
+    ]
+    tail = [call()] + ([clobber_between] if clobber_between is not None else []) + [
+        st(V0, ld(V2, 8), size=8),
+        Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
+    ]
+    exit_ = [Return(next(_ids), [ld(V0, 8)])]
+    return graph(entry, head, tail, exit_, edges=[(0, 1), (1, 2), (2, 1), (1, 3)])
+
+
+def test_copy_chain_that_closes_in_a_loop():
+    """samples/newstar_infect_vmp: the handle goes v0 -> esi -> v2 -> v0 once per iteration."""
+    g, (entry, head, tail, exit_) = _copy_loop()
+    n = forward_stack_temps(g, callee_saved=[ESI])
+    assert n >= 2
+    # v0 = v2 was a copy of v0 onto itself, and with it gone nothing reads v2
+    assert [type(x) for x in tail.statements] == [Call, Jump]
+    assert not any(isinstance(x, Store) for x in head.statements)
+    assert isinstance(entry.statements[0], Store), "the initialisation stays"
+
+
+def test_copy_chain_broken_by_a_write():
+    # esi is not callee-saved here: the calls in between may change it
+    g, bs = _copy_loop()
+    forward_stack_temps(g, callee_saved=[])
+    assert any(isinstance(x, Store) and x.addr.offset == -0x390 for x in bs[2].statements)
+    # v0 is assigned something else on the way round
+    g, bs = _copy_loop(clobber_between=st(-0x380, c(7, 64), size=8))
+    forward_stack_temps(g, callee_saved=[ESI])
+    assert any(isinstance(x, Store) and x.addr.offset == -0x390 for x in bs[2].statements)
+    g, bs = _copy_loop(clobber_between=Assignment(next(_ids), _r(ESI), c(7, 64)))
+    forward_stack_temps(g, callee_saved=[ESI])
+    # esi changed after v2 was taken from it: v2 still equals v0, so the copy back is still redundant
+    assert not any(isinstance(x, Store) and x.addr.offset == -0x390 for x in bs[2].statements)
+
+
+def test_copies_must_agree_on_every_path():
+    """x = a on one path, x = b on the other; y = a afterwards is not a copy of x."""
+    A, B, X, Y = -0x100, -0x108, -0x110, -0x118
+    g, bs = graph(
+        [ConditionalJump(next(_ids), BinaryOp(next(_ids), "CmpNE", [ld(-0x18), c(0)], False, bits=1),
+                         Const(next(_ids), None, 0x1100, 64), Const(next(_ids), None, 0x1200, 64))],
+        [st(X, ld(A, 8), size=8)],
+        [st(X, ld(B, 8), size=8)],
+        [st(Y, ld(X, 8), size=8), st(A, ld(X, 8), size=8), Return(next(_ids), [add(ld(Y, 8), add(ld(A, 8), ld(B, 8)))])],
+        edges=[(0, 1), (0, 2), (1, 3), (2, 3)],
+    )
+    forward_stack_temps(g)
+    # a = x in the join block is a real assignment: on one path x is b
+    assert "stack_base-256" in " ".join(str(x) for x in bs[3].statements if isinstance(x, Store)) \
+        or any(isinstance(x, Store) and x.addr.offset == A for x in bs[3].statements)
+
+
+def test_same_block_copy_back():
+    """t = x; x = t  -> nothing (and t unread)."""
+    g, (b,) = graph([st(-0x100, ld(-0x108, 8), size=8), st(-0x108, ld(-0x100, 8), size=8),
+                     Return(next(_ids), [ld(-0x108, 8)])])
+    assert forward_stack_temps(g) == 2
+    assert len(b.statements) == 1
+
+
 # --- dead stores and privacy -------------------------------------------------------------------
 
 def test_dead_private_store_is_removed():
@@ -556,9 +636,13 @@ def _noise(seed, addr):
 
 
 class _Machine:
-    def __init__(self, seed, abi_regs):
-        self.seed, self.abi_regs = seed, abi_regs
+    def __init__(self, seed, abi_regs, clobbered=()):
+        self.seed, self.abi_regs, self.clobbered = seed, abi_regs, clobbered
         self.mem, self.regs, self.tmps, self.trace, self.ncalls = {}, {}, {}, [], 0
+
+    def reg_value(self, offset):
+        """A register that was never assigned still has the value it had on entry."""
+        return self.regs.get(offset, _noise(self.seed, offset) * 0x0101010101010101)
 
     def rd(self, addr, size):
         return sum(self.mem.get(addr + i, _noise(self.seed, addr + i)) << (8 * i) for i in range(size))
@@ -574,7 +658,7 @@ class _Machine:
         if isinstance(e, StackBaseOffset):
             return (BASE + e.offset) & mask
         if isinstance(e, Register):
-            return self.regs.get(e.reg_offset, _noise(self.seed, e.reg_offset) * 0x0101010101010101) & mask
+            return self.reg_value(e.reg_offset) & mask
         if isinstance(e, Tmp):
             return self.tmps.get(e.tmp_idx, 0) & mask
         if isinstance(e, Load):
@@ -619,6 +703,8 @@ class _Machine:
                     seen.append(self.rd(a, 16))
                     self.wr(a, 8, (self.ncalls * 0x1234567 + n * 0x89ABCDEF + self.seed) & M64)
             self.trace.append(("call", tuple(args), tuple(seen)))
+            for r in self.clobbered:   # the registers a callee does not have to preserve
+                self.regs[r] = (self.ncalls * 0x2545F491 + r * 0x9E3779B1 + self.seed) & M64
             if stmt.ret_expr is not None:
                 self.regs[stmt.ret_expr.reg_offset] = (self.ncalls * 0x51ED270B + self.seed) & M64
         elif isinstance(stmt, ConditionalJump):
@@ -626,7 +712,7 @@ class _Machine:
         elif isinstance(stmt, Return):
             self.trace.append(("return", tuple(self.ev(e) for e in stmt.ret_exprs)))
             # what the caller can see besides: the general purpose registers
-            self.trace.append(("abi", tuple(self.regs.get(r) for r in self.abi_regs)))
+            self.trace.append(("abi", tuple(self.reg_value(r) for r in self.abi_regs)))
         else:
             raise AssertionError("interpreter: " + type(stmt).__name__)
 
@@ -634,7 +720,7 @@ class _Machine:
 class _Gen:
     def __init__(self, rng, arch):
         self.r = rng
-        self.rax, self.rbx, self.d = (arch.registers[n][0] for n in ("rax", "rbx", "d"))
+        self.rax, self.rbx, self.d, self.rcx = (arch.registers[n][0] for n in ("rax", "rbx", "d", "rcx"))
         self.pool = {32: [], 64: []}  # expression objects already used somewhere in the function
 
     def reg(self, off):
@@ -672,10 +758,23 @@ class _Gen:
         op = r.choice(["Add", "Sub", "And", "Or", "Xor"])
         return BinaryOp(next(_ids), op, [self.expr(bits, depth + 1), self.expr(bits, depth + 1)], False, bits=bits)
 
+    def plain(self):
+        """A plain 64-bit read of a location: the raw material of copy chains."""
+        r = self.r
+        k = r.randrange(5)
+        if k < 3:
+            return ld(self.slot(PRIVATE, 8), 8)
+        return self.reg(r.choice([self.rbx, self.rcx, self.rax]))
+
     def stmt(self):
         r = self.r
-        k = r.randrange(20)
+        k = r.randrange(26)
         size = r.choice([4, 4, 8])
+        if k >= 20:
+            # copies between private slots and registers
+            if k < 23:
+                return st(self.slot(PRIVATE, 8), self.plain(), size=8)
+            return Assignment(next(_ids), self.reg(r.choice([self.rbx, self.rcx])), self.plain())
         if k < 10:
             return st(self.slot(PRIVATE, size), self.expr(size * 8), size=size)
         if k < 12:
@@ -708,8 +807,8 @@ class _Gen:
         )
 
 
-def _execute(blocks, seed, abi_regs):
-    m = _Machine(seed, abi_regs)
+def _execute(blocks, seed, abi_regs, clobbered=()):
+    m = _Machine(seed, abi_regs, clobbered)
     for b in (blocks[0], blocks[1], blocks[1], blocks[2]):
         for stmt in b.statements:
             m.run(stmt)
@@ -724,13 +823,15 @@ def _run_fuzz(seed, programs):
     for n in range(programs):
         g, blocks = gen.function()
         before = [list(b.statements) for b in blocks]
-        expected = [_execute(blocks, s, (gen.rax, gen.rbx)) for s in (1, 2, 3)]
-        k = forward_stack_temps(g, arch=arch)
+        # rbx is callee-saved, rcx is not: calls scramble it
+        abi, clobbered = (gen.rax, gen.rbx), (gen.rcx,)
+        expected = [_execute(blocks, s, abi, clobbered) for s in (1, 2, 3)]
+        k = forward_stack_temps(g, arch=arch, callee_saved=[tuple(arch.registers["rbx"])])
         if k:
             rewritten += 1
             removed += k
         for s, want in zip((1, 2, 3), expected):
-            got = _execute(blocks, s, (gen.rax, gen.rbx))
+            got = _execute(blocks, s, abi, clobbered)
             if got != want:
                 lines = ["program %d of seed %d, machine seed %d" % (n, seed, s)]
                 for i, (old, b) in enumerate(zip(before, blocks)):

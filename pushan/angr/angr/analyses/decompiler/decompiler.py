@@ -22,7 +22,7 @@ from .decompilation_options import DecompilationOption
 from .decompilation_cache import DecompilationCache
 from .utils import remove_labels
 from .sequence_walker import SequenceWalker
-from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic
+from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic, callee_saved_register_ranges
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -204,8 +204,11 @@ class Decompiler(Analysis):
             try:
                 # forwarding joins expressions, the bitwise rules shorten them, and a shorter expression may
                 # have lost a read that kept another scratch slot alive
+                callee_saved = callee_saved_register_ranges(
+                    self.project.arch, self.func.calling_convention or self.project.factory.cc()
+                )
                 for _ in range(4):
-                    if not forward_stack_temps(clinic.graph, arch=self.project.arch):
+                    if not forward_stack_temps(clinic.graph, arch=self.project.arch, callee_saved=callee_saved):
                         break
                     simplify_merged_logic(clinic.graph, self.project, self.kb, self.func.addr)
             except Exception:  # pylint:disable=broad-except

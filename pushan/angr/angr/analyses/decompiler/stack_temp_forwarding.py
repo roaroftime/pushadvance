@@ -22,6 +22,8 @@ rewrites three shapes:
 * **partial read** -- the same, where the only read is of the low part of what was stored (the
   stored expression is truncated), or a wider load that is immediately truncated back to the width
   of the store (``v0 = x; v1 = 0; ... (int)*(long long *)&v0``);
+* **redundant copy** -- a copy between two locations that already hold the same value, as
+  established by an available-copies analysis over the whole function (see further down);
 * **dead storage** -- a store to a slot, or an assignment to a temporary or to one of the flag
   registers (the direction, ID and AC flags and the flag thunk), whose value never reaches a
   statement with an effect.  This is a mark-and-sweep over the whole function, so it also removes
@@ -615,18 +617,194 @@ def _one_round(graph) -> int:
     return changed
 
 
-def forward_stack_temps(graph, arch=None) -> int:
+# --- copies that put a value back where it already is ------------------------------------------
+#
+# A VM saves the native registers into its context before a call and restores them afterwards.  After
+# devirtualisation that is a chain of copies, and in a loop the chain closes:
+#
+#     while (true) { v13 = v0; ...; v14 = FindNextFileW(v13, &v7); v2 = v13; if (!v14) break; ...; v0 = v2; }
+#
+# ``v0 = v2`` assigns v0 the value it already has.  Which locations hold the same value is a forward
+# "available copies" analysis: the state is a partition of the tracked locations (private stack slots,
+# registers, temporaries), a plain copy ``x = y`` moves x into y's class, any other write to x makes x a
+# class of its own, a call does that to every register that is not callee-saved, and where paths meet
+# only what holds on all of them survives.  A copy between two locations already in one class is removed.
+
+def callee_saved_register_ranges(arch, cc=None) -> List[Tuple[int, int]]:
+    """
+    (offset, size) of the general purpose registers a callee preserves, for the given calling convention
+    (an instance or class with CALLER_SAVED_REGS).  Empty if that cannot be told.
+    """
+    caller_saved = getattr(cc, "CALLER_SAVED_REGS", None)
+    if not caller_saved:
+        return []
+    by_arch = {
+        "AMD64": ("rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"),
+        "X86": ("ebx", "ebp", "esi", "edi"),
+    }
+    out = []
+    for name in by_arch.get(arch.name, ()):
+        if name not in caller_saved and name in arch.registers:
+            out.append(tuple(arch.registers[name]))
+    return out
+
+
+def _tracked(expr, fn: "_Function"):
+    """The location `expr` reads, if it is a plain read of a tracked location."""
+    if isinstance(expr, Expr.Load):
+        if isinstance(expr.addr, Expr.StackBaseOffset) and isinstance(expr.size, int) \
+                and expr.guard is None and fn.private(expr.addr.offset, expr.size):
+            return ("s", expr.addr.offset, expr.size)
+        return None
+    if isinstance(expr, Expr.Register):
+        return ("r", expr.reg_offset, expr.size)
+    if isinstance(expr, Expr.Tmp):
+        return ("t", expr.tmp_idx, expr.bits)
+    return None
+
+
+def _copy_of(stmt, info: _StmtInfo, fn: "_Function"):
+    """(destination, source) if the statement is a plain copy between tracked locations, else (destination, None)."""
+    dst = None
+    src_expr = None
+    if isinstance(stmt, Stmt.Store) and info.stack_write is not None:
+        off, size = info.stack_write
+        if fn.private(off, size):
+            dst = ("s", off, size)
+            src_expr = stmt.data
+    elif isinstance(stmt, Stmt.Assignment):
+        if isinstance(stmt.dst, Expr.Register):
+            dst = ("r", stmt.dst.reg_offset, stmt.dst.size)
+        elif isinstance(stmt.dst, Expr.Tmp):
+            dst = ("t", stmt.dst.tmp_idx, stmt.dst.bits)
+        src_expr = stmt.src
+    if dst is None:
+        return None, None
+    src = _tracked(src_expr, fn)
+    if src is None or src == dst:
+        return dst, None
+    # same width on both sides
+    width = lambda loc: loc[2] if loc[0] == "t" else loc[2] * 8
+    if width(src) != width(dst):
+        return dst, None
+    return dst, src
+
+
+def _loc_killed(loc, info: _StmtInfo, callee_saved) -> bool:
+    kind = loc[0]
+    if kind == "s":
+        w = info.stack_write
+        return w is not None and _overlap(loc[1], loc[2], w[0], w[1])
+    if kind == "r":
+        if any(_regs_overlap((loc[1], loc[2]), w) for w in info.reg_writes):
+            return True
+        if info.is_call or info.facts.calls:
+            return not any(off <= loc[1] and loc[1] + loc[2] <= off + size for off, size in callee_saved)
+        return False
+    return loc[1] in info.tmp_writes
+
+
+def _copies_transfer(partition: frozenset, stmt, info: _StmtInfo, fn: "_Function", callee_saved):
+    """:return: (partition after the statement, True if the statement is a copy between equal locations)"""
+    dst, src = _copy_of(stmt, info, fn)
+    if src is not None and any(dst in cls and src in cls for cls in partition):
+        return partition, True
+    classes = []
+    for cls in partition:
+        kept = frozenset(loc for loc in cls if not _loc_killed(loc, info, callee_saved))
+        if len(kept) > 1:
+            classes.append(kept)
+    if src is not None and not _loc_killed(src, info, callee_saved):
+        for n, cls in enumerate(classes):
+            if src in cls:
+                classes[n] = cls | {dst}
+                break
+        else:
+            classes.append(frozenset((dst, src)))
+    return frozenset(classes), False
+
+
+def _copies_meet(a: frozenset, b: frozenset) -> frozenset:
+    out = set()
+    for x in a:
+        for y in b:
+            both = x & y
+            if len(both) > 1:
+                out.add(both)
+    return frozenset(out)
+
+
+def _remove_redundant_copies(graph, callee_saved=()) -> int:
+    """Remove copies between locations that already hold the same value.  Returns the number removed."""
+    fn = _Function(graph)
+    blocks = fn.blocks
+    entries = [b for b in blocks if graph.in_degree(b) == 0]
+    if not entries:
+        return 0
+    out_state: Dict[object, frozenset] = {}
+    order = list(blocks)
+
+    def block_in(block):
+        states = [out_state[p] for p in graph.predecessors(block) if p in out_state]
+        if graph.in_degree(block) == 0:
+            return frozenset()
+        if not states:
+            return None  # not reached yet
+        state = states[0]
+        for other in states[1:]:
+            state = _copies_meet(state, other)
+        return state
+
+    def run(block, state, collect=None):
+        for idx, (stmt, info) in enumerate(zip(block.statements, fn.infos[block])):
+            state, redundant = _copies_transfer(state, stmt, info, fn, callee_saved)
+            if redundant and collect is not None:
+                collect.add(idx)
+        return state
+
+    changed = True
+    rounds = 0
+    while changed and rounds < 200:
+        changed = False
+        rounds += 1
+        for block in order:
+            state = block_in(block)
+            if state is None:
+                continue
+            new_out = run(block, state)
+            if out_state.get(block) != new_out:
+                out_state[block] = new_out
+                changed = True
+    if changed:
+        return 0  # no fixed point within the budget: touch nothing
+
+    removed = 0
+    for block in order:
+        state = block_in(block)
+        if state is None:
+            continue
+        redundant: Set[int] = set()
+        run(block, state, redundant)
+        if redundant:
+            block.statements = [st for i, st in enumerate(block.statements) if i not in redundant]
+            removed += len(redundant)
+    return removed
+
+
+def forward_stack_temps(graph, arch=None, callee_saved=()) -> int:
     """
     Rewrite the AIL graph in place (statement lists of its blocks are replaced, statements are not mutated).
 
-    :param arch: The architecture; when given, dead assignments to its flag registers are removed too.
-    :return:     The number of statements removed.
+    :param arch:         The architecture; when given, dead assignments to its flag registers are removed too.
+    :param callee_saved: (offset, size) of the registers calls preserve, see `callee_saved_register_ranges`.
+    :return:             The number of statements removed.
     """
     total = 0
     flag_regs = flag_register_ranges(arch) if arch is not None else ()
     try:
         for _ in range(MAX_ROUNDS):
-            n = _sweep_dead(graph, flag_regs)
+            n = _remove_redundant_copies(graph, callee_saved)
+            n += _sweep_dead(graph, flag_regs)
             n += _one_round(graph)
             if not n:
                 break

@@ -3,14 +3,12 @@ extern char g_6c2140;
 int VM_1()
 {
     unsigned int *v0;  // [bp-0x390]
-    unsigned int *v2;  // [bp-0x380]
     char v6;  // [bp-0x360]
     char v7;  // [bp-0x35c]
     char v8;  // [bp-0x330]
     char v9;  // [bp-0x10c]
     unsigned int v10;  // [bp-0x8]
     unsigned int *v12;  // eax
-    unsigned int *v13;  // esi
     unsigned int v14;  // eax
     unsigned int v15;  // eax
 
@@ -26,14 +24,11 @@ int VM_1()
     SetFileAttributesW(&v8, 128);
     while (true)
     {
-        v13 = v0;
         CopyFileW(&v9, &v8, 0);
-        v14 = FindNextFileW(v13, &v7);
-        v2 = v13;
+        v14 = FindNextFileW(v0, &v7);
         if (!v14)
             break;
         SetFileAttributesW(&v8, 128);
-        v0 = v2;
     }
     v15 = security_check_cookie(3141592654);
     return v15;

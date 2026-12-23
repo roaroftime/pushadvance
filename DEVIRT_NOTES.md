@@ -18,7 +18,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
 | smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 = v4 / 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
-| newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 40 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { …; if (!v14) break; … }` |
+| newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 35 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
 Each matches the original source (`if (input == 5) … else …`,
@@ -204,7 +204,7 @@ stack variables: `k = k + 1` comes out as `v0 = v2 + 1; v2 = v0;` and a loop
 counter as `for (v3 = 0; v3 < 5; v3 = v1) { …; v1 = v3 + 1; }`. The
 decompiler's own simplifications do not remove stores to memory they cannot
 prove dead. This pass runs on the final AIL graph, where the whole function is
-visible, and does three things:
+visible, and does four things:
 
 * a value stored in a slot that has exactly one reader, an identical load
   later in the same block: the load is replaced by the stored expression and
@@ -219,6 +219,16 @@ visible, and does three things:
   part of what was stored (the stored expression is truncated), or a wider
   load immediately truncated back to the stored width (`v0 = x; v1 = 0; …
   (int)*(long long *)&v0`);
+* a copy between two locations that already hold the same value. A VM saves
+  the native registers into its context before a call and restores them
+  afterwards; in a loop the chain of copies closes,
+  `v13 = v0; …; v2 = v13; …; v0 = v2`, and `v0 = v2` assigns `v0` what it
+  already holds. Which locations are equal is a forward available-copies
+  analysis over the function: the state is a partition of private slots,
+  registers and temporaries; a plain copy moves its destination into the
+  source's class, any other write makes the written location a class of its
+  own, a call does that to every register that is not callee-saved, and where
+  paths meet only what holds on all of them survives;
 * storage whose value never reaches a statement with an effect: stores to
   private slots, assignments to temporaries, and assignments to the flag
   registers (direction, ID and AC flags, the flag thunk). This is a
@@ -253,9 +263,11 @@ given, register and temporary assignments) are executed by a small interpreter
 before and after the pass, and everything observable from outside — call
 arguments and the memory behind them, stores through pointers, branch
 conditions, returned values, registers at the return — must be identical.
-Planting any of five bugs in the pass (ignoring an intervening write, moving
+Planting any of nine bugs in the pass (ignoring an intervening write, moving
 an expression past something that changes it, ignoring escapes, a wrong
-overlap test, sweeping general-purpose registers) makes it fail. It has also
+overlap test, sweeping general-purpose registers, counting reads by object
+identity, treating every register as callee-saved, taking the union where
+paths meet, keeping a copy alive across a write to its source) makes it fail. It has also
 earned its keep: it found that a load through a pointer was being moved past
 a direct store to an address-taken slot the pointer could refer to. What it
 missed at first is instructive too. The propagator re-uses expression objects,
