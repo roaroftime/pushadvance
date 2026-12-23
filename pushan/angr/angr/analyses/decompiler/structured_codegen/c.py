@@ -35,6 +35,7 @@ from ....utils.loader import is_in_readonly_segment, is_in_readonly_section
 from ..utils import structured_node_is_simple_return
 from ....errors import UnsupportedNodeTypeError
 from ....knowledge_plugins.cfg.memory_data import MemoryData, MemoryDataSort
+from ..string_literals import string_at
 from ... import Analysis, register_analysis
 from ..region_identifier import MultiNode
 from ..structuring.structurer_nodes import (
@@ -532,7 +533,11 @@ class CFunction(CConstruct):  # pylint:disable=abstract-method
                     varname = v.variable.name
                 yield "extern ", None
                 yield from type_to_c_repr_chunks(v.type, name=varname, name_type=v, full=False)
-                yield ";\n", None
+                yield ";", None
+                note = self.codegen.initial_string_note(v.variable)
+                if note:
+                    yield "  // " + note, None
+                yield "\n", None
             yield "\n", None
 
         yield indent_str, None
@@ -2520,6 +2525,27 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
             return _mapping.get(n)(signed=signed).with_arch(self.project.arch)
         return SimTypeNum(n * self.project.arch.byte_width, signed=signed).with_arch(self.project.arch)
 
+    def initial_string_note(self, variable) -> Optional[str]:
+        """
+        The string that a global in writable data starts out with, as a C literal, for a comment on its
+        declaration; None if it does not hold one.  (Strings in read-only data are printed in place.)
+        """
+        addr = getattr(variable, "addr", None)
+        if not isinstance(addr, int) or isinstance(variable, SimStackVariable):
+            return None
+        try:
+            md = string_at(self.project, addr, typed=True, allow_writable=True)
+            if md is None or md.content is None:
+                return None
+            if md.sort == MemoryDataSort.UnicodeString:
+                text, prefix = md.content.decode("utf_16_le"), "L"
+            else:
+                text, prefix = md.content.decode("utf-8"), ""
+        except Exception:  # pylint:disable=broad-except
+            return None
+        if len(text) > 60:
+            text = text[:57] + "..."
+        return CConstant.str_to_c_str(text, prefix=prefix)
     def _variable(self, variable: SimVariable, fallback_type_size: Optional[int]) -> CVariable:
         # TODO: we need to fucking make sure that variable recovery and type inference actually generates a size
         # TODO: for each variable it links into the fucking ail. then we can remove fallback_type_size.
@@ -3094,7 +3120,11 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
                         type_ = target_func.prototype.args[i].with_arch(self.project.arch)
 
                 if isinstance(arg, Expr.Const):
-                    if type_ is None or is_machine_word_size_type(type_, self.project.arch):
+                    # a parameter the prototype declares as char* stays one: guessing from the value alone
+                    # turned every pointer into void*, and short strings ("%d") were never recognised
+                    declared = unpack_typeref(type_) if type_ is not None else None
+                    is_char_ptr = isinstance(declared, SimTypePointer) and isinstance(declared.pts_to, SimTypeChar)
+                    if type_ is None or (is_machine_word_size_type(type_, self.project.arch) and not is_char_ptr):
                         type_ = guess_value_type(arg.value, self.project) or type_
 
                     new_arg = self._handle_Expr_Const(arg, type_=type_)
@@ -3231,6 +3261,12 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
                 ):
                     reference_values[type_] = self._cfg.memory_data[expr.value]
                     inline_string = True
+                elif isinstance(expr.value, int) and (self._cfg is None or expr.value not in self._cfg.memory_data):
+                    # no CFG has looked at this address (a devirtualised function comes without one)
+                    md = string_at(self.project, expr.value, typed=True)
+                    if md is not None and md.sort == MemoryDataSort.String:
+                        reference_values[type_] = md
+                        inline_string = True
             elif isinstance(type_, SimTypeInt):
                 # int
                 reference_values[type_] = expr.value
@@ -3240,8 +3276,10 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
             # (BOT*) instead of a char*.
 
             if isinstance(expr.value, int):
-                if expr.value in self.project.kb.functions:
+                if expr.value in self.project.kb.functions and not inline_string:
                     # It's a function pointer
+                    # (unless the callee takes a char* here and a string is what is there: the function list of
+                    # a devirtualised binary has entries in the middle of data)
                     # We don't care about the actual prototype here
                     type_ = SimTypePointer(SimTypeBottom(label="void")).with_arch(self.project.arch)
                     reference_values[type_] = self.project.kb.functions[expr.value]
@@ -3273,6 +3311,20 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
                             self.project, expr.value
                         ):
                             inline_string = True
+
+                # the same guess without a CFG, from the bytes of the image alone
+                elif (
+                    not reference_values
+                    and expr.bits == self.project.arch.bits
+                    and expr.value > 0x10000
+                    and (self._cfg is None or expr.value not in self._cfg.memory_data)
+                ):
+                    md = string_at(self.project, expr.value, typed=False)
+                    if md is not None:
+                        char_ty = SimTypeChar() if md.sort == MemoryDataSort.String else SimTypeWideChar()
+                        type_ = SimTypePointer(char_ty.with_arch(self.project.arch)).with_arch(self.project.arch)
+                        reference_values[type_] = md
+                        inline_string = True
 
         if type_ is None:
             # default to int
