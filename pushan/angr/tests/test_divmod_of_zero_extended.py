@@ -83,7 +83,6 @@ def test_left_alone():
     assert OPT.optimize(low(divmod_(sext, c(10, 128)))) is None                                    # sign extension
     shifted = Convert(None, 128, 64, False, BinaryOp(None, "Shr", [dm, c(32, 8)], False, bits=128))
     assert OPT.optimize(shifted) is None                                                           # not the high half
-    assert OPT.optimize(Convert(None, 128, 32, False, dm)) is None                                 # not half the width
     assert OPT.optimize(Convert(None, 64, 128, False, x)) is None
     assert OPT.optimize(low(BinaryOp(None, "Div", [concat(c(0, 64), x), c(10, 128)], False, bits=128))) is None
 
@@ -93,6 +92,34 @@ def test_tags_survive():
     e = Convert(5, 128, 64, False, dm, ins_addr=0x4010)
     r = OPT.optimize(e)
     assert r.idx == 5 and r.tags.get("ins_addr") == 0x4010
+
+
+def test_fewer_bits_wanted_than_the_operation_has():
+    """samples/netsky1_vmp: ``cProcesses = iCbneeded / sizeof(DWORD)`` on 32-bit values, divided in 64 bits."""
+    n32 = var(5, 32)
+    zext = Convert(None, 32, 64, False, n32)
+    dm = divmod_(concat(c(0, 64), zext), c(4, 128))
+    q = OPT.optimize(Convert(None, 128, 32, False, dm))
+    assert isinstance(q, BinaryOp) and q.op == "Div" and q.bits == 32
+    assert q.operands[0] is n32 and q.operands[1].value == 4 and q.operands[1].bits == 32
+    r = OPT.optimize(Convert(None, 128, 32, False, BinaryOp(None, "Shr", [dm, c(64, 8)], False, bits=128)))
+    assert r.op == "Mod" and r.bits == 32 and r.operands[0] is n32
+    # variable divisor that is a zero extension as well
+    d32 = var(6, 32)
+    dm = divmod_(concat(c(0, 64), zext), Convert(None, 32, 64, False, d32))
+    q = OPT.optimize(Convert(None, 128, 32, False, dm))
+    assert q.op == "Div" and q.bits == 32 and q.operands[0] is n32 and q.operands[1] is d32
+    # the dividend is a full 64-bit value: the division stays 64-bit and its result is truncated
+    dm = divmod_(concat(c(0, 64), x), c(4, 128))
+    q = OPT.optimize(Convert(None, 128, 32, False, dm))
+    assert isinstance(q, Convert) and q.from_bits == 64 and q.to_bits == 32
+    assert q.operand.op == "Div" and q.operand.bits == 64 and q.operand.operands[0] is x
+    # a divisor that does not fit in 32 bits: the 32-bit division would be a different one
+    dm = divmod_(concat(c(0, 64), zext), c(1 << 40, 128))
+    q = OPT.optimize(Convert(None, 128, 32, False, dm))
+    assert isinstance(q, Convert) and q.operand.bits == 64 and q.operand.operands[1].value == 1 << 40
+    # widening conversions are not this rule's business
+    assert OPT.optimize(Convert(None, 64, 128, False, x)) is None
 
 
 if __name__ == "__main__":

@@ -13,6 +13,14 @@ When the high half of the dividend is zero the double width never comes into pla
     Conv(2N->N, DivMod(0:x, d))          ==>   x / d
     Conv(2N->N, DivMod(0:x, d) >> N)     ==>   x % d
 
+Compiled code often wants less than the full register: ``iCbneeded / sizeof(DWORD)`` on 32-bit operands,
+divided with a 64-bit ``div``, comes out as ``Conv(128->32, (0:Conv(32->64, n)) /m 4)``.  A conversion to fewer than N bits takes the low bits of the
+same quotient or remainder, and when ``x`` is itself the zero extension of an M-bit value and the divisor
+fits in M bits, so do the quotient and the remainder -- the whole operation is the M-bit one:
+
+    Conv(2N->M, DivMod(0:x, d))             ==>   Conv(N->M, x / d)
+    Conv(2N->M, DivMod(0:zext(y), d))       ==>   y / d              (y and d of M bits)
+
 Only the unsigned DivMod with a provably zero high half is rewritten.
 """
 from ailment.expression import BinaryOp, Convert, Const
@@ -46,8 +54,9 @@ class DivModOfZeroExtended(PeepholeOptimizationExprBase):
         return None
 
     def optimize(self, expr: Convert, **kwargs):  # pylint:disable=unused-argument
-        n = expr.to_bits
-        if expr.from_bits != 2 * n or n not in (8, 16, 32, 64):
+        m = expr.to_bits
+        n = expr.from_bits // 2
+        if expr.from_bits != 2 * n or n not in (8, 16, 32, 64) or m > n or m not in (8, 16, 32, 64):
             return None
         if getattr(expr, "from_type", Convert.TYPE_INT) != Convert.TYPE_INT \
                 or getattr(expr, "to_type", Convert.TYPE_INT) != Convert.TYPE_INT:
@@ -74,4 +83,23 @@ class DivModOfZeroExtended(PeepholeOptimizationExprBase):
             d = self._narrow(divisor, n)
         if d is None or (isinstance(d, Const) and d.value == 0):
             return None
-        return BinaryOp(expr.idx, op, [x, d], False, bits=n, **expr.tags)
+        if m == n:
+            return BinaryOp(expr.idx, op, [x, d], False, bits=n, **expr.tags)
+        # fewer bits are wanted than the operation has
+        y = self._narrow(x, m) if m * 2 == n else self._zero_extended_from(x, m, n)
+        if y is not None and not isinstance(y, Const):
+            if isinstance(d, Const) and isinstance(d.value, int) and 0 < d.value < (1 << m):
+                return BinaryOp(expr.idx, op, [y, Const(d.idx, None, d.value, m, **d.tags)], False, bits=m,
+                                **expr.tags)
+            d_m = self._zero_extended_from(d, m, n)
+            if d_m is not None:
+                return BinaryOp(expr.idx, op, [y, d_m], False, bits=m, **expr.tags)
+        inner_op = BinaryOp(None, op, [x, d], False, bits=n, **expr.tags)
+        return Convert(expr.idx, n, m, False, inner_op, **expr.tags)
+
+    @staticmethod
+    def _zero_extended_from(expr, m, n):
+        """The M-bit value that the N-bit `expr` is the zero extension of (or None)."""
+        if isinstance(expr, Convert) and not expr.is_signed and expr.from_bits == m and expr.to_bits == n                 and getattr(expr, "from_type", Convert.TYPE_INT) == Convert.TYPE_INT                 and getattr(expr, "to_type", Convert.TYPE_INT) == Convert.TYPE_INT:
+            return expr.operand
+        return None
