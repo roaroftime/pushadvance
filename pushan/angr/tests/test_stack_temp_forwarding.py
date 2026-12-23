@@ -475,11 +475,55 @@ def test_reused_scratch_slot():
         call(t()),
         Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
     ], [st(S, c(0)), Return(next(_ids), [ld(S)])], edges=[(0, 1)])
-    assert forward_stack_temps(g) == 3
-    assert [type(x) for x in b.statements] == [Store, Call, Jump]
-    # the last value of the block still goes to the slot (the next block overwrites it, but that is its business)
-    final = b.statements[0].data
+    assert forward_stack_temps(g) == 5
+    # the last value goes straight into the call as well: the only other read of the slot, in the next block,
+    # comes after that block's own store to it and cannot see this one (and that store has one reader too)
+    assert [type(x) for x in b.statements] == [Call, Jump]
+    assert [type(x) for x in _.statements] == [Return] and _.statements[0].ret_exprs[0].value == 0
+    final = b.statements[0].args[0]
     assert final.op == "BitwiseNeg" and "Load" not in str(final).replace("Load(addr=stack_base-8", "")
+
+
+def test_reused_scratch_slot_whose_last_value_is_read_later():
+    """The same, but the next block reads the slot before storing to it: the last value has two readers."""
+    P, C, S = -0x360, -0x8, -0x364
+    neg = lambda e: UnaryOp(next(_ids), "BitwiseNeg", e)
+    t = lambda: Tmp(next(_ids), None, 467, 32)
+    g, (b, _) = graph([
+        st(S, neg(ld(C))),
+        Assignment(next(_ids), t(), ld(S)),
+        call(t()),
+        Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
+    ], [st(-0x400, ld(S)), st(S, c(0)), Return(next(_ids), [ld(S), ld(-0x400)])], edges=[(0, 1)])
+    forward_stack_temps(g)
+    assert isinstance(b.statements[0], Store) and b.statements[0].addr.offset == S
+    # ... and only part of it supplied by the next block is not enough either
+    g, (b, _) = graph([
+        st(S, neg(ld(C))),
+        Assignment(next(_ids), t(), ld(S)),
+        call(t()),
+        Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
+    ], [st(S, c(0, 16), size=2), Return(next(_ids), [ld(S)])], edges=[(0, 1)])
+    forward_stack_temps(g)
+    assert isinstance(b.statements[0], Store) and b.statements[0].addr.offset == S
+
+
+def test_scratch_slot_reused_by_another_block_is_forwarded_in_each():
+    """samples/sample_vm_x-mas-ctf: ``v1 = n - 35; if (v1) ...`` in one block, ``v1 = c - t; if (v1) ...`` in another."""
+    V = -0x2a
+    sub = lambda x, y: BinaryOp(next(_ids), "Sub", [x, y], False, bits=32)
+    cond = lambda: BinaryOp(next(_ids), "CmpNE", [ld(V), c(0)], False, bits=1)
+    jump = lambda: ConditionalJump(next(_ids), cond(), Const(next(_ids), None, 0x1100, 64),
+                                   Const(next(_ids), None, 0x1200, 64))
+    g, (b0, b1, b2) = graph(
+        [st(V, sub(ld(-0x10), c(35))), jump()],
+        [st(V, sub(ld(-0x14), ld(-0x18))), jump()],
+        [Return(next(_ids), [c(0)])],
+        edges=[(0, 1), (0, 2), (1, 1), (1, 2)])
+    assert forward_stack_temps(g) == 2
+    for blk in (b0, b1):
+        (only,) = blk.statements
+        assert isinstance(only, ConditionalJump) and only.condition.operands[0].op == "Sub"
 
 
 def test_value_that_leaves_the_block_is_not_local():

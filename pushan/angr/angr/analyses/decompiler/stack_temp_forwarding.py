@@ -232,10 +232,13 @@ class _Function:
         self.blocks = list(graph.nodes())
         self.infos: Dict[object, List[_StmtInfo]] = {}
         self.reads_by_byte: Dict[int, List[tuple]] = defaultdict(list)
+        # occurrences of loads whose every byte was stored earlier in their own block: (id(block), index, n)
+        self.supplied_locally: Set[Tuple[int, int, int]] = set()
         escapes: Set[int] = set()
         for block in self.blocks:
             infos = [_stmt_info(s) for s in block.statements]
             self.infos[block] = infos
+            written: Set[int] = set()  # stack bytes this block has stored so far
             for idx, info in enumerate(infos):
                 escapes |= info.facts.escapes
                 for n, (off, size, load) in enumerate(info.facts.stack_reads):
@@ -245,6 +248,11 @@ class _Function:
                     rec = (block, idx, off, size, load, n)
                     for byte in range(off, off + size):
                         self.reads_by_byte[byte].append(rec)
+                    if written and all(byte in written for byte in range(off, off + size)):
+                        self.supplied_locally.add((id(block), idx, n))
+                if info.stack_write is not None:
+                    w_off, w_size = info.stack_write
+                    written.update(range(w_off, w_off + w_size))
         self.lowest_escape = min(escapes) if escapes else None
         self.tmp_writers: Dict[int, int] = defaultdict(int)
         self.tmp_reads: Dict[int, List[Tuple[object, int, Expr.Tmp]]] = defaultdict(list)
@@ -270,6 +278,31 @@ class _Function:
                     seen.add(key)
                     out.append(rec[:5])
         return out
+
+
+def _readers_of_store(fn: _Function, block, i: int, off: int, size: int):
+    """
+    The occurrences of loads that may see what statement `i` of `block` stores in the private stack bytes
+    [off, off+size), for a store whose value may leave the block: (block, index, off, size, Load).
+
+    Every load that overlaps those bytes counts, except one that stands somewhere else (in another block, or
+    in front of the store) and has had all of its own bytes stored earlier in its own block -- whatever this
+    store wrote is gone by the time that load runs.  A VM reuses the same few scratch slots in every block
+    (``v1 = n - 35; if (v1) ...`` here, ``v1 = c - table[i]; if (v1) ...`` there); without this each of those
+    stores has "two readers" and none is ever forwarded.
+    """
+    seen, out = set(), []
+    for byte in range(off, off + size):
+        for rec in fn.reads_by_byte.get(byte, ()):
+            key = (id(rec[0]), rec[1], rec[5])
+            if key in seen:
+                continue
+            seen.add(key)
+            downstream = rec[0] is block and rec[1] > i
+            if not downstream and key in fn.supplied_locally:
+                continue
+            out.append(rec[:5])
+    return out
 
 
 def _movable(fn: _Function, block, i: int, j: int, expr_facts: _Facts) -> bool:
@@ -595,7 +628,7 @@ def _one_round(graph) -> int:
             if local is not None:
                 reads = [(block, j, r_off, r_size, load) for j, r_off, r_size, load in local]
             else:
-                reads = fn.reads_of(off, size)
+                reads = _readers_of_store(fn, block, i, off, size)
 
             # dead store
             if not reads:
@@ -625,17 +658,23 @@ def _one_round(graph) -> int:
                 old = load
                 new = _low_part(data, r_size * 8)
             elif r_size > size and load.endness == "Iend_LE":
-                # the wider read must be cut back to exactly what was stored, and be the only read of
-                # everything it covers
-                if local is not None or not fn.private(r_off, r_size) or len(fn.reads_of(r_off, r_size)) != 1:
+                if local is not None or not fn.private(r_off, r_size):
                     continue
                 old = _find_truncation(stmts[j], load)
-                if old is None or old.to_bits != size * 8:
+                if old is not None and old.to_bits == size * 8:
+                    # the wider read is cut back to exactly what was stored; it must be the only read of
+                    # everything it covers
+                    if len(fn.reads_of(r_off, r_size)) != 1:
+                        continue
+                else:
                     # read whole.  what lies above the stored value must then be known: a zero stored there
                     # makes the read a zero extension (a VM widens a 32-bit value by pushing it and a zero
-                    # and popping 64 bits)
+                    # and popping 64 bits).  that store goes too, so this read has to be all that sees it
                     also = _zero_store_above(fn, block, j, off + size, r_size - size)
                     if also is None or also == i:
+                        continue
+                    upper = _readers_of_store(fn, block, also, off + size, r_size - size)
+                    if len(upper) != 1 or upper[0][0] is not block or upper[0][1] != j:
                         continue
                     old = load
                     new = Expr.Convert(None, size * 8, r_size * 8, False, data, **data.tags)
@@ -949,10 +988,12 @@ def simplify_merged_logic(graph, project=None, kb=None, func_addr=None) -> None:
     from .peephole_optimizations.bitwise_canonicalization import BitwiseCanonicalization  # pylint:disable=import-outside-toplevel
     from .peephole_optimizations.remove_redundant_negations import RemoveRedundantNegations  # pylint:disable=import-outside-toplevel
     from .peephole_optimizations.remove_cascading_conversions import RemoveCascadingConversions  # pylint:disable=import-outside-toplevel
+    from .peephole_optimizations.equality_with_offset import EqualityWithOffset  # pylint:disable=import-outside-toplevel
     from .utils import peephole_optimize_exprs  # pylint:disable=import-outside-toplevel
 
     opts = [cls(project, kb, func_addr)
-            for cls in (BitwiseCanonicalization, RemoveRedundantNegations, RemoveCascadingConversions)]
+            for cls in (BitwiseCanonicalization, RemoveRedundantNegations, RemoveCascadingConversions,
+                        EqualityWithOffset)]
     for block in graph.nodes():
         if getattr(block, "statements", None):
             peephole_optimize_exprs(block, opts)
