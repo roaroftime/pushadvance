@@ -483,9 +483,24 @@ class CFunction(CConstruct):  # pylint:disable=abstract-method
             else:
                 name = str(variable)
 
-            # sort by number of occurrences
+            # sort by number of occurrences.  cvar_and_vartypes is a set, so among equally frequent types the
+            # order used to be whatever the hashes of this run made it (the same function came out with
+            # `unsigned long v4` in one run and `char v4` in the next); ties now go to the wider type, then
+            # to the name.
             vartypes = [x[1] for x in cvar_and_vartypes]
-            vartypes = list(dict.fromkeys(sorted(vartypes, key=vartypes.count, reverse=True)))
+
+            def _type_order(ty, _all=vartypes):
+                try:
+                    size = ty.size or 0
+                except Exception:  # pylint:disable=broad-except
+                    size = 0
+                try:
+                    text = ty.c_repr() if isinstance(ty, SimType) else str(ty)
+                except Exception:  # pylint:disable=broad-except
+                    text = str(ty)
+                return -_all.count(ty), -size, text
+
+            vartypes = list(dict.fromkeys(sorted(vartypes, key=_type_order)))
 
             for i, var_type in enumerate(vartypes):
                 if i == 0:
@@ -2546,6 +2561,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
         if len(text) > 60:
             text = text[:57] + "..."
         return CConstant.str_to_c_str(text, prefix=prefix)
+
     def _variable(self, variable: SimVariable, fallback_type_size: Optional[int]) -> CVariable:
         # TODO: we need to fucking make sure that variable recovery and type inference actually generates a size
         # TODO: for each variable it links into the fucking ail. then we can remove fallback_type_size.

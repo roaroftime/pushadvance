@@ -2936,6 +2936,31 @@ class Clinic(Analysis):
         if not is_expr and stmt.ret_expr:
             self._link_variables_on_expr(variable_manager, global_variables, block, stmt_idx, stmt, stmt.ret_expr)
 
+    @staticmethod
+    def _pick_variable(candidates, size=None):
+        """
+        One (variable, offset) out of several that variable recovery offers for the same expression.
+
+        The candidates come as a set, and taking "the first" made the output differ from run to run: a slot
+        that is read as 8 bytes and whose address is passed to a callee as ``char *`` has an 8-byte and a
+        1-byte variable, and the same load was printed as ``v4`` in one run and ``*((long long *)&v4)`` in the
+        next.  Prefer the variable of the size being accessed, then the larger one, then go by name.
+        """
+
+        def key(item):
+            var, offset = item
+            var_size = getattr(var, "size", None)
+            var_size = var_size if isinstance(var_size, int) else 0
+            return (
+                0 if size is not None and var_size == size else 1,
+                -var_size,
+                str(getattr(var, "ident", None) or ""),
+                str(getattr(var, "name", None) or ""),
+                offset if isinstance(offset, int) else 0,
+            )
+
+        return min(candidates, key=key)
+
     def _link_variables_on_expr(self, variable_manager, global_variables, block, stmt_idx, stmt, expr):
         """
         Link atoms (AIL expressions) in the given expression to corresponding variables identified previously.
@@ -2960,7 +2985,7 @@ class Clinic(Analysis):
             else:
                 final_reg_vars = reg_vars
             if len(final_reg_vars) >= 1:
-                reg_var, offset = next(iter(final_reg_vars))
+                reg_var, offset = self._pick_variable(final_reg_vars, expr.size)
                 expr.variable = reg_var
                 expr.variable_offset = offset
 
@@ -2993,14 +3018,14 @@ class Clinic(Analysis):
                     l.error(
                         "More than one variable are available for atom %s. Consider fixing it using phi nodes.", expr
                     )
-                var, offset = next(iter(variables))
+                var, offset = self._pick_variable(variables, expr.size)
                 expr.variable = var
                 expr.variable_offset = offset
 
         elif type(expr) is ailment.Expr.BinaryOp:
             variables = variable_manager.find_variables_by_atom(block.addr, stmt_idx, expr, block_idx=block.idx)
             if len(variables) >= 1:
-                var, offset = next(iter(variables))
+                var, offset = self._pick_variable(variables, getattr(expr, "size", None))
                 expr.variable = var
                 expr.variable_offset = offset
             else:
@@ -3014,7 +3039,7 @@ class Clinic(Analysis):
         elif type(expr) is ailment.Expr.UnaryOp:
             variables = variable_manager.find_variables_by_atom(block.addr, stmt_idx, expr, block_idx=block.idx)
             if len(variables) >= 1:
-                var, offset = next(iter(variables))
+                var, offset = self._pick_variable(variables, getattr(expr, "size", None))
                 expr.variable = var
                 expr.variable_offset = offset
             else:
@@ -3026,7 +3051,7 @@ class Clinic(Analysis):
         elif type(expr) is ailment.Expr.ITE:
             variables = variable_manager.find_variables_by_atom(block.addr, stmt_idx, expr, block_idx=block.idx)
             if len(variables) >= 1:
-                var, offset = next(iter(variables))
+                var, offset = self._pick_variable(variables, getattr(expr, "size", None))
                 expr.variable = var
                 expr.variable_offset = offset
             else:
@@ -3037,7 +3062,7 @@ class Clinic(Analysis):
         elif isinstance(expr, ailment.Expr.BasePointerOffset):
             variables = variable_manager.find_variables_by_atom(block.addr, stmt_idx, expr, block_idx=block.idx)
             if len(variables) >= 1:
-                var, offset = next(iter(variables))
+                var, offset = self._pick_variable(variables, getattr(expr, "size", None))
                 expr.variable = var
                 expr.variable_offset = offset
 

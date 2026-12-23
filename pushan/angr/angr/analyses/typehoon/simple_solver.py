@@ -71,6 +71,37 @@ class RecursiveType:
         self.offset = offset
 
 
+class _OrderedWorklist:
+    """A first-in, first-out queue that holds each item at most once at a time."""
+
+    def __init__(self, items=()):
+        self._queue = []
+        self._head = 0
+        self._waiting = set()
+        for item in items:
+            self.add(item)
+
+    def add(self, item) -> None:
+        if item not in self._waiting:
+            self._waiting.add(item)
+            self._queue.append(item)
+
+    def pop(self):
+        item = self._queue[self._head]
+        self._head += 1
+        self._waiting.discard(item)
+        if self._head > 4096 and self._head * 2 > len(self._queue):
+            del self._queue[: self._head]
+            self._head = 0
+        return item
+
+    def __bool__(self) -> bool:
+        return self._head < len(self._queue)
+
+    def __len__(self) -> int:
+        return len(self._queue) - self._head
+
+
 class SimpleSolver:
     """
     SimpleSolver is, literally, a simple, unification-based type constraint solver.
@@ -91,9 +122,34 @@ class SimpleSolver:
         self._lower_bounds = defaultdict(BottomType)
         self._upper_bounds = defaultdict(TopType)
         self._recursive_types = defaultdict(set)
+        # every set of constraints and type variables is walked in the order of this key.  the sets are hashed
+        # by class objects, i.e. by memory addresses, and neither the closure below nor the bounds computed
+        # from it are independent of the order in which they are built: the same function used to come out
+        # with ``unsigned long v4`` in one run and ``char v4`` plus a cast at every use in the next.
+        self._order_keys = {}
 
         self.solve()
         self.solution = self.determine()
+
+    def _order(self, items):
+        """`items` in an order that depends on nothing but what they are."""
+        keys = self._order_keys
+
+        def key(x):
+            k = keys.get(x)
+            if k is None:
+                k = keys[x] = (type(x).__name__, repr(x))
+            return k
+
+        return sorted(items, key=key)
+
+    @staticmethod
+    def _size_of(type_constant) -> int:
+        try:
+            size = type_constant.size
+        except Exception:  # pylint:disable=broad-except
+            return 0
+        return size if isinstance(size, int) else 0
 
     def solve(self):
         # import pprint
@@ -150,18 +206,26 @@ class SimpleSolver:
         replacements = {}
         constraints = set()
 
+        def _equate(typevar, constant):
+            # a type variable may be equated with several constants (an 8-byte slot whose address is also
+            # passed where a char* is expected).  the last one in set order used to win; now the widest does,
+            # and among equally wide ones the first in a fixed order
+            current = replacements.get(typevar)
+            if current is None or self._size_of(constant) > self._size_of(current):
+                replacements[typevar] = constant
+
         # collect equivalence relations
-        for constraint in self._constraints:
+        for constraint in self._order(self._constraints):
             if isinstance(constraint, Equivalence):
                 # | type_a == type_b
                 # we apply unification and removes one of them
                 ta, tb = constraint.type_a, constraint.type_b
                 if isinstance(ta, TypeConstant) and isinstance(tb, TypeVariable):
                     # replace tb with ta
-                    replacements[tb] = ta
+                    _equate(tb, ta)
                 elif isinstance(ta, TypeVariable) and isinstance(tb, TypeConstant):
                     # replace ta with tb
-                    replacements[ta] = tb
+                    _equate(ta, tb)
                 else:
                     # they are both type variables. we will determine a representative later
                     graph.add_edge(ta, tb)
@@ -173,7 +237,7 @@ class SimpleSolver:
                 replacements[tv] = representative
 
         # replace
-        for constraint in self._constraints:
+        for constraint in self._order(self._constraints):
             if isinstance(constraint, Existence):
                 replaced, new_constraint = constraint.replace(replacements)
 
@@ -238,7 +302,9 @@ class SimpleSolver:
         subtypevars = defaultdict(set)  # {k: {v}}: v <: k
         supertypevars = defaultdict(set)  # {k: {v}}: k <: v
 
-        constraints = set(constraints)  # make a copy
+        # a worklist in a fixed order.  `constraints.add` below only queues what is not waiting already,
+        # exactly as adding to the set this used to be did
+        constraints = _OrderedWorklist(self._order(set(constraints)))
 
         while constraints:
             constraint = constraints.pop()
@@ -270,32 +336,32 @@ class SimpleSolver:
                     if subtype not in subtypevars[supertype]:
                         if supertype is not subtype:
                             subtypevars[supertype].add(subtype)
-                            for s in supertypevars[subtype]:
+                            for s in self._order(supertypevars[subtype]):
                                 # re-add impacted constraints
                                 constraints.add(Subtype(subtype, s))
 
                     if subtype in subtypevars:
-                        for v in subtypevars[subtype]:
+                        for v in self._order(subtypevars[subtype]):
                             if v not in subtypevars[supertype]:
                                 if supertype is not v:
                                     subtypevars[supertype].add(v)
-                                    for sup in supertypevars[v]:
+                                    for sup in self._order(supertypevars[v]):
                                         constraints.add(Subtype(subtype, sup))
 
                 if isinstance(subtype, TypeVariable):
                     if supertype not in supertypevars[subtype]:
                         if subtype is not supertype:
                             supertypevars[subtype].add(supertype)
-                            for s in subtypevars[supertype]:
+                            for s in self._order(subtypevars[supertype]):
                                 # re-add impacted constraints
                                 constraints.add(Subtype(s, supertype))
 
                     if supertype in supertypevars:
-                        for v in supertypevars[supertype]:
+                        for v in self._order(supertypevars[supertype]):
                             if v not in supertypevars[subtype]:
                                 if v is not subtype:
                                     supertypevars[subtype].add(v)
-                                    for sup in supertypevars[v]:
+                                    for sup in self._order(supertypevars[v]):
                                         constraints.add(Subtype(subtype, sup))
 
             elif isinstance(constraint, Equivalence):
@@ -315,8 +381,8 @@ class SimpleSolver:
     def _find_recursive_types(self, subtypevars):
         ptr_class = self._pointer_class()
 
-        for var in list(subtypevars.keys()):
-            sts = subtypevars[var].copy()
+        for var in self._order(subtypevars.keys()):
+            sts = self._order(subtypevars[var])
             if isinstance(var, DerivedTypeVariable) and isinstance(var.label, HasField):
                 for subtype_var in sts:
                     if var.type_var.type_var == subtype_var:
@@ -353,19 +419,18 @@ class SimpleSolver:
 
     def _compute_lower_upper_bounds(self, subtypevars, supertypevars):
         # compute the least upper bound for each type variable
-        for typevar, upper_bounds in supertypevars.items():
-            if typevar is None:
-                continue
+        for typevar in self._order(k for k in supertypevars if k is not None):
+            upper_bounds = self._order(supertypevars[typevar])
             if isinstance(typevar, TypeConstant):
                 continue
             self._upper_bounds[typevar] = self._meet(typevar, *upper_bounds, translate=self._get_upper_bound)
 
         # compute the greatest lower bound for each type variable
         seen = set()  # loop avoidance
-        queue = list(subtypevars)
+        queue = self._order(subtypevars)
         while queue:
             typevar = queue.pop(0)
-            lower_bounds = subtypevars[typevar]
+            lower_bounds = self._order(subtypevars[typevar])
 
             if typevar not in seen:
                 # we detect if it depends on any other typevar upon the first encounter
