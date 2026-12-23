@@ -24,6 +24,7 @@ from .utils import remove_labels
 from .sequence_walker import SequenceWalker
 from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic, callee_saved_register_ranges
 from .jump_targets import retarget_jumps_to_successors
+from .return_duplication import duplicate_returns
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -35,6 +36,8 @@ l = logging.getLogger(name=__name__)
 
 # set to False to keep the VM's stack temporaries exactly as the simplifications left them
 FORWARD_STACK_TEMPS = True
+# set to False to keep the single shared return block of compiled code
+DUPLICATE_RETURNS = True
 
 _PEEPHOLE_OPTIMIZATIONS_TYPE = Optional[
     Iterable[Union[Type["PeepholeOptimizationStmtBase"], Type["PeepholeOptimizationExprBase"]]]
@@ -217,6 +220,13 @@ class Decompiler(Analysis):
 
         # the structurer finds the exits of a loop by the targets of its jumps, so they must match the edges
         retarget_jumps_to_successors(clinic.graph)
+
+        # one epilogue, many ways to it: give each its own return statement
+        if DUPLICATE_RETURNS:
+            try:
+                duplicate_returns(clinic.graph)
+            except Exception:  # pylint:disable=broad-except
+                l.warning("Duplicating return statements failed; continuing without it.", exc_info=True)
 
         # structuring must not depend on the order in which earlier passes happened to touch the blocks
         clinic.graph = canonicalize_graph_order(clinic.graph)
