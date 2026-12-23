@@ -93,6 +93,7 @@ a VEX flag-helper call):
 | loop_themida | 15 | 15 | 1 | 0 |
 | loop_ultra_vmp | 111 | 16 | 4 | 0 |
 | loop_vmp | 108 | 16 | 4 | 0 |
+| netsky1_vmp | 222 | 146 | 8 | 0 |
 | newstar_backdoor_vmp | 46 | 69 | 1 | 0 |
 | newstar_infect_ultra_vmp | 81 | 35 | 7 | 0 |
 | newstar_infect_vmp | 82 | 35 | 7 | 0 |
@@ -104,9 +105,18 @@ structures, which upstream's output had dropped. The two flag-helper lines
 that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
 the frontier list).
 
-The larger samples of the dataset need more memory than the 8 GB VM they were
-run in here: `netsky1_vmp`, `newstar_backdoor_ultra_vmp` and the Themida
-builds of the malware samples were killed at caps between 2.7 and 4.4 GB.
+`netsky1_vmp` (a process killer: enumerate processes, compare the module name,
+terminate) is the first of the larger samples; all eight of its branch
+conditions, which upstream printed as flag-helper expressions up to 4,000
+characters long, are now `if (v13 >= v17)`, `if (v33)`, `if ((int)v2)` and so
+on. It needs 68 minutes and more than 2.7 GB.
+
+The rest of the larger samples need more memory than the 8 GB VM they were run
+in here. With a 7 GB cap, `newstar_backdoor_ultra_vmp` was killed after 11
+minutes while the VM-aware CFG recovery had 3,200 blocks, `smt_no_solve_themida`
+and `hunatcha_themida` were killed in the symbolizer after 73 and 141 minutes,
+and `huffman_themida` was still in the symbolizer when its 3.5 hour limit ran
+out. All of that is upstream's front end, before the decompiler is reached.
 
 ## The pieces
 
@@ -568,8 +578,9 @@ instead of two. The passes add no measurable time (62 s with, 62 s without, on
   `goto`.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
-* The larger samples (`huffman`, `netsky1`, `curl`, …) have not been
-  regenerated on this fork yet; they take hours each and several gigabytes.
+* The larger samples (`huffman`, `curl`, the Themida builds of the malware
+  samples, …) have not been regenerated on this fork yet; the front end runs
+  out of memory or time on them in an 8 GB VM (see "Numbers").
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
   removed when they close a cycle.
