@@ -17,7 +17,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${PUSHAN_IMAGE:-pushan-artifact:latest}"
 SRC="$REPO/pushan/angr/angr"
 DST=/opt/pushan/lib/python3.12/site-packages/angr
-DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py analyses/decompiler/callsite_maker.py procedures/definitions/msvcr.py}"
+DIRS="${PUSHAN_DEV_DIRS:-analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py analyses/decompiler/callsite_maker.py procedures/definitions/msvcr.py analyses/decompiler/ail_simplifier.py}"
 PY=/opt/pushan/bin/python
 
 MOUNTS=(-v "$REPO:/work")
@@ -29,7 +29,7 @@ TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist tes
        test_block_eval test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
        test_static_store_load_forwarding test_bitwise_canonicalization
        test_equality_with_offset test_propagator_logical_or test_call_defines_pointed_variable
-       test_divmod_of_zero_extended"
+       test_divmod_of_zero_extended test_escaped_stack_offsets"
 
 cmd="${1:-}"
 [ $# -gt 0 ] && shift

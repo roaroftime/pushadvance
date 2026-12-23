@@ -617,6 +617,91 @@ def _one_round(graph) -> int:
     return changed
 
 
+def lowest_escaped_stack_offset(blocks, leaving_only: bool = False) -> Optional[int]:
+    """
+    The lowest stack offset whose address is used as a value somewhere in the given blocks, or None if no stack
+    address is.  See `escaped_stack_offsets`.
+    """
+    offsets = escaped_stack_offsets(blocks, leaving_only=leaving_only)
+    return min(offsets) if offsets else None
+
+
+def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
+    """
+    The stack offsets whose addresses are used as values somewhere in the given blocks.
+
+    A pointer that leaves the function may be used to reach anything at or above it -- the rest of a struct, the
+    elements of an array -- so nothing at or above the lowest of them is private to the function.
+
+    :param leaving_only: Count only addresses that provably leave the function: arguments of calls, data stored
+                         through a pointer or at a static address, returned values.  A VM also parks stack
+                         addresses in its own context (saved stack pointers, mostly); with this flag those do not
+                         count, and neither does address arithmetic.
+
+    Unlike the rest of this module the scan never gives up: what it cannot look into it skips, which makes the
+    result a lower bound on what escapes, for callers that only want to be more careful than they were.
+    """
+    found: Set[int] = set()
+
+    def note(offset):
+        if isinstance(offset, int):
+            found.add(offset)
+
+    def children(expr):
+        out = []
+        ops = getattr(expr, "operands", None)
+        if isinstance(ops, (list, tuple)):
+            out += [c for c in ops if isinstance(c, (Expr.Expression, Stmt.Call))]
+        for attr in ("operand", "cond", "iftrue", "iffalse", "dirty_expr"):
+            child = getattr(expr, attr, None)
+            if isinstance(child, (Expr.Expression, Stmt.Call)):
+                out.append(child)
+        return out
+
+    def value(expr, leaves: bool, depth=0):
+        """`leaves`: the value of `expr` goes somewhere outside the function."""
+        if depth > 200 or expr is None:
+            return
+        if isinstance(expr, Expr.StackBaseOffset):
+            if leaves or not leaving_only:
+                note(expr.offset)
+            return
+        if isinstance(expr, Expr.Load):
+            if not isinstance(expr.addr, Expr.StackBaseOffset):
+                # an address computed from a stack address is arithmetic on it, not a way out
+                value(expr.addr, False, depth + 1)
+            return
+        if isinstance(expr, Stmt.Call):
+            if isinstance(expr.target, Expr.Expression):
+                value(expr.target, False, depth + 1)
+            for arg in expr.args or ():
+                value(arg, True, depth + 1)
+            return
+        for child in children(expr):
+            value(child, leaves, depth + 1)
+
+    for block in blocks:
+        for stmt in getattr(block, "statements", None) or ():
+            if isinstance(stmt, Stmt.Store):
+                to_stack = isinstance(stmt.addr, Expr.StackBaseOffset)
+                if not to_stack:
+                    value(stmt.addr, False)
+                value(stmt.data, not to_stack)
+            elif isinstance(stmt, Stmt.Assignment):
+                value(stmt.src, False)
+            elif isinstance(stmt, Stmt.Call):
+                value(stmt, False)
+            elif isinstance(stmt, Stmt.ConditionalJump):
+                value(stmt.condition, False)
+            elif isinstance(stmt, Stmt.Return):
+                for e in stmt.ret_exprs or ():
+                    value(e, True)
+            elif isinstance(stmt, Stmt.Jump):
+                if isinstance(stmt.target, Expr.Expression):
+                    value(stmt.target, False)
+    return found
+
+
 # --- copies that put a value back where it already is ------------------------------------------
 #
 # A VM saves the native registers into its context before a call and restores them afterwards.  After

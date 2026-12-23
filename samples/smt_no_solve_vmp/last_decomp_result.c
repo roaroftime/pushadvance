@@ -12,10 +12,10 @@ int VM_1()
     v3 = 0;
     printf(&g_7ff73d609310);
     scanf(&g_7ff73d609324, (unsigned int)&v4);
-    for (; *((long long *)&v4); v4 = *((long long *)&v4) / 10)
+    for (; v4; v4 /= 10)
     {
         v5 = v3 * 32 + v3;
-        v3 = v5 + *((long long *)&v4) % 10;
+        v3 = v5 + v4 % 10;
         v3 ^= v3 >> 3;
     }
     if (v3 != 226292709949525)

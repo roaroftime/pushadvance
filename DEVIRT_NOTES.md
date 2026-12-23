@@ -17,7 +17,8 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_themida | Themida Fish | flag blob, loop body and `printf` argument missing | `for (v0 = 0; v0 < 5; v0 += 1) { v1 += 1; }` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
-| smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 = v4 / 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
+| newstar_backdoor_vmp (real malware, 32-bit) | VMProtect | 46 lines, ~900-char condition, `sockaddr` and `STARTUPINFO` initialisation missing | `sa` and `si` fields assigned as in the source (`v12 = 2; v13 = htons(1234); … v2 = 68; v5 = 257; …`), `if (!strcmp(…))` |
+| smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 /= 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 35 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
@@ -463,6 +464,24 @@ zero high half is rewritten.
   first time round. Upstream's reference output for the sample has exactly
   that test. A call now gives every stack variable whose address it receives
   an explicit unknown value.
+* **Dead-store removal deleted the fields of structs passed by address**
+  (`analyses/decompiler/ail_simplifier.py`). A stack store with no use *in the
+  function* was removed, and reaching definitions do not see what a callee
+  reads through a pointer. In `newstar_backdoor_vmp` the source's
+  `sa.sin_family = AF_INET; sa.sin_port = htons(1234); sa.sin_addr.s_addr =
+  htonl(INADDR_ANY); bind(s, &sa, 16);` came out as
+  `htons(1234); htonl(0); bind(v7, &v3, 16);`, and the nine assignments that
+  fill the `STARTUPINFO` for `CreateProcessA` were gone as well. (An existing
+  guard only protected the exact address that escapes, not the rest of the
+  object.) How far an object extends is not known, but it ends before the next
+  address that is handed out, so stores lying between two stack addresses that
+  leave the function — as call arguments, through a pointer or static address,
+  or as the return value — are now kept. Two wider rules were tried and made
+  the output worse: counting addresses the VM merely parks in its own context
+  made its scratch slots untouchable, and protecting everything above the
+  lowest escaped address kept the flag words the VM pushes onto the frame's
+  overhead area while the frame is set up and torn down (`hunatcha_vmp` went
+  from 36 lines to 135).
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever

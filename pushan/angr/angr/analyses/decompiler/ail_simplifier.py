@@ -1612,6 +1612,21 @@ class AILSimplifier(Analysis):
         stackarg_offsets = (
             {(tpl[1] & mask) for tpl in self._stack_arg_offsets} if self._stack_arg_offsets is not None else None
         )
+        # a callee that is handed the address of a local may read what lies behind it: the fields of a struct, the
+        # elements of a buffer.  reaching definitions do not see those reads, so a store such as
+        # ``sa.sin_port = htons(1234)`` before ``bind(s, &sa, 16)`` has no use and used to be removed here.
+        # how far an object extends is not known, but it ends before the next address that is handed out, so
+        # stores between two such addresses are kept.  (above the highest one the frame's own overhead begins,
+        # and that is where a VM pushes its scratch values while the frame is being set up and torn down.)
+        from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
+
+        leaving = escaped_stack_offsets(
+            [self.blocks.get(old_block, old_block) for old_block in self.func_graph.nodes()], leaving_only=True
+        )
+        lowest_escape = min(leaving) if leaving else None
+        highest_escape = max(leaving) if leaving else None
+        sign_bit = 1 << (self.project.arch.bits - 1)
+
         def_: Definition
         for def_ in rd.all_definitions:
             if def_.dummy:
@@ -1619,6 +1634,17 @@ class AILSimplifier(Analysis):
             # we do not remove references to global memory regions no matter what
             if isinstance(def_.atom, atoms.MemoryLocation) and isinstance(def_.atom.addr, int):
                 if not self.allow_global_dead_ass_elim:
+                    continue
+            if (
+                lowest_escape is not None
+                and isinstance(def_.atom, atoms.MemoryLocation)
+                and isinstance(def_.atom.addr, atoms.SpOffset)
+                and isinstance(def_.atom.addr.offset, int)
+            ):
+                offset = def_.atom.addr.offset & mask
+                if offset & sign_bit:
+                    offset -= 1 << self.project.arch.bits
+                if lowest_escape <= offset < highest_escape:
                     continue
             if isinstance(def_.atom, atoms.MemoryLocation):
                 if not self._remove_dead_memdefs:
@@ -1779,6 +1805,19 @@ class AILSimplifier(Analysis):
             # Optional DSE must not introduce failures on deeply nested input.
             return {}
         escaped = sorted(escape.addresses)
+        from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
+
+        leaving = escaped_stack_offsets(
+            [self.blocks.get(old_block, old_block) for old_block in self.func_graph], leaving_only=True
+        )
+        if leaving:
+            # what lies between two addresses that are handed to someone else may be read through the lower one
+            lowest_leaving, highest_leaving = min(leaving), max(leaving)
+            for key, (offset, size) in list(candidates.items()):
+                if lowest_leaving <= offset < highest_leaving:
+                    del candidates[key]
+            if not candidates:
+                return {}
         ranges = []
         for start, end in sorted(escape.access_ranges):
             if start == end:
