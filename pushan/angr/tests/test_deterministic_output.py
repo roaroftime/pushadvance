@@ -117,6 +117,32 @@ def test_linked_variable_among_equals_goes_by_name():
     assert Clinic._pick_variable({(a, 8), (a, 0)}, 8) == (a, 0)  # same variable at two offsets: the lower
 
 
+def test_declared_type_among_candidates():
+    import archinfo
+    from angr.analyses.decompiler.structured_codegen.c import order_candidate_types
+    from angr.sim_type import SimTypeChar, SimTypeLong, SimTypeInt, SimTypeBottom, SimStruct, SimTypePointer
+
+    arch = archinfo.ArchAMD64()
+    ch, lg, it = SimTypeChar().with_arch(arch), SimTypeLong(signed=False).with_arch(arch), SimTypeInt().with_arch(arch)
+    # equally frequent: the wider one, whatever order they come in
+    for order in ([ch, lg], [lg, ch]):
+        assert order_candidate_types(order)[0] is lg
+    # the more frequent one wins over the wider one
+    assert order_candidate_types([ch, lg, ch])[0] is ch
+    assert order_candidate_types([it, lg, it, ch]) == [it, lg, ch]
+    # types that cannot say how large they are (samples/simple_vm_RCTF2018 has such a struct): no crash,
+    # and they sort after the ones that can
+    bottom = SimTypeBottom()
+    opaque = SimStruct({}, name="struct_0", pack=False, align=None)
+    ptr = SimTypePointer(opaque).with_arch(arch)
+    for order in ([opaque, ch, bottom, ptr], [bottom, ptr, ch, opaque]):
+        out = order_candidate_types(order)
+        assert len(out) == 4 and out[0] is ptr and out[1] is ch
+    assert order_candidate_types([]) == []
+    # a type without an architecture has no size either
+    assert order_candidate_types([SimTypeInt(), ch])[0] is ch
+
+
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

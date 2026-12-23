@@ -162,6 +162,31 @@ def is_machine_word_size_type(type_: SimType, arch: "archinfo.Arch") -> bool:
     return isinstance(type_, SimTypeReg) and type_.size == arch.bits
 
 
+def order_candidate_types(vartypes: list) -> list:
+    """
+    The distinct candidate types of a variable, the one to declare first.
+
+    The most frequent comes first.  The candidates arrive from a set, so among equally frequent types the order
+    used to be whatever the hashes of this run made it (the same function came out with ``unsigned long v4`` in
+    one run and ``char v4`` in the next); ties now go to the wider type, then to the name.
+    """
+
+    def key(ty):
+        try:
+            size = ty.size
+        except Exception:  # pylint:disable=broad-except
+            size = 0
+        if not isinstance(size, int):
+            size = 0  # a struct without a layout answers NotImplemented, a bottom type None
+        try:
+            text = ty.c_repr() if isinstance(ty, SimType) else str(ty)
+        except Exception:  # pylint:disable=broad-except
+            text = str(ty)
+        return -vartypes.count(ty), -size, text
+
+    return list(dict.fromkeys(sorted(vartypes, key=key)))
+
+
 def guess_value_type(value: int, project: "angr.Project") -> Optional[SimType]:
     if project.kb.functions.contains_addr(value):
         # might be a function pointer
@@ -483,24 +508,7 @@ class CFunction(CConstruct):  # pylint:disable=abstract-method
             else:
                 name = str(variable)
 
-            # sort by number of occurrences.  cvar_and_vartypes is a set, so among equally frequent types the
-            # order used to be whatever the hashes of this run made it (the same function came out with
-            # `unsigned long v4` in one run and `char v4` in the next); ties now go to the wider type, then
-            # to the name.
-            vartypes = [x[1] for x in cvar_and_vartypes]
-
-            def _type_order(ty, _all=vartypes):
-                try:
-                    size = ty.size or 0
-                except Exception:  # pylint:disable=broad-except
-                    size = 0
-                try:
-                    text = ty.c_repr() if isinstance(ty, SimType) else str(ty)
-                except Exception:  # pylint:disable=broad-except
-                    text = str(ty)
-                return -_all.count(ty), -size, text
-
-            vartypes = list(dict.fromkeys(sorted(vartypes, key=_type_order)))
+            vartypes = order_candidate_types([x[1] for x in cvar_and_vartypes])
 
             for i, var_type in enumerate(vartypes):
                 if i == 0:
