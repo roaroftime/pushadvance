@@ -45,7 +45,7 @@ int VM_1()
         FreeLibrary(v15);
         return -1;
     }
-    (unsigned int)v30 = K32EnumProcesses(&v22, 0x1000, &v16);
+    v30 = K32EnumProcesses(&v22, 0x1000, &v16);
     if (!(unsigned int)v30)
     {
         FreeLibrary(v15);
@@ -66,10 +66,10 @@ int VM_1()
         v14 = v8;
         if (v31)
         {
-            (unsigned int)v32 = K32EnumProcessModules(v14, &v21, 8, &v16);
+            v32 = K32EnumProcessModules(v14, &v21, 8, &v16);
             if ((unsigned int)v32)
             {
-                (unsigned int)v33 = K32GetModuleBaseNameA(v14, *((long long *)&v21), &v23, 260);
+                v33 = K32GetModuleBaseNameA(v14, *((long long *)&v21), &v23, 260);
                 v2 = v33;
                 v20 = v2;
             }
@@ -92,7 +92,7 @@ int VM_1()
         FreeLibrary(v15);
         return -1;
     }
-    (unsigned int)v38 = TerminateProcess(v14, 0);
+    v38 = TerminateProcess(v14, 0);
     v2 = v38;
     if (!(int)v2)
     {

@@ -28,7 +28,7 @@ from ....sim_type import (
     SimTypeReg,
 )
 from ....knowledge_plugins.functions import Function
-from ....sim_variable import SimVariable, SimTemporaryVariable, SimStackVariable, SimMemoryVariable
+from ....sim_variable import SimVariable, SimTemporaryVariable, SimStackVariable, SimMemoryVariable, SimRegisterVariable
 from ....utils.constants import is_alignment_mask
 from ....utils.library import get_cpp_function_name
 from ....utils.loader import is_in_readonly_segment, is_in_readonly_section
@@ -3150,7 +3150,12 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
 
         ret_expr = None
         if not is_expr and stmt.ret_expr is not None:
-            ret_expr = self._handle(stmt.ret_expr)
+            # a 32-bit result in a 64-bit register variable is an assignment to the whole variable (see
+            # _handle_Expr_Register); every other destination is rendered as before
+            ret = stmt.ret_expr
+            whole = (isinstance(ret, Expr.Register) and ret.size == 4 and self.project.arch.name == "AMD64"
+                     and isinstance(ret.variable, SimRegisterVariable) and ret.variable.size == 8)
+            ret_expr = self._handle(ret, lvalue=whole)
 
         result = CFunctionCall(
             target,
@@ -3226,6 +3231,11 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
             if expr.variable.size == expr.size:
                 return cvar
             offset = 0 if expr.variable_offset is None else expr.variable_offset
+            if (lvalue and offset == 0 and expr.size == 4 and expr.variable.size == 8
+                    and self.project.arch.name == "AMD64" and isinstance(expr.variable, SimRegisterVariable)):
+                # writing the 32-bit half of a 64-bit register clears the other half: the assignment is to the
+                # whole variable.  ((unsigned int)v30 = f(); is not C, and says less.)
+                return cvar
             # FIXME: The type should be associated to the register expression itself
             type_ = self.default_simtype_from_size(expr.size, signed=False)
             return self._access_constant_offset(self._get_variable_reference(cvar), offset, type_, lvalue, negotiate)
