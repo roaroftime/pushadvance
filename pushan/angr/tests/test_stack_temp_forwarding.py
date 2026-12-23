@@ -10,7 +10,7 @@ import networkx
 from ailment import Block
 from ailment.expression import BinaryOp, UnaryOp, Convert, Const, Tmp, Load, Register, StackBaseOffset
 from ailment.statement import Assignment, Store, Call, ConditionalJump, Jump, Return  # pylint:disable=unused-import
-from angr.analyses.decompiler.stack_temp_forwarding import forward_stack_temps
+from angr.analyses.decompiler.stack_temp_forwarding import forward_stack_temps, simplify_merged_logic
 
 _ids = itertools.count(1)
 CC = object()  # any calling convention: the pass only cares that the call site is resolved
@@ -30,6 +30,10 @@ def ld(off, size=4):
 
 def st(off, data, size=4, guard=None):
     return Store(next(_ids), sb(off), data, size, "Iend_LE", guard=guard)
+
+
+def add64(a, b):
+    return BinaryOp(next(_ids), "Add", [a, b], False, bits=64)
 
 
 def add(a, b):
@@ -128,6 +132,9 @@ def test_wide_read_truncated_explicitly():
         Return(next(_ids), [ld(-0x114)]),
     ])
     assert forward_stack_temps(g) == 4
+    # v0:v1 is read whole, as a zero extension, and the conversion in front of it cuts that back again;
+    # the decompiler runs the conversion rules over the result, as here
+    simplify_merged_logic(g)
     _only_increment(b)
 
 
@@ -138,6 +145,21 @@ def test_low_part_of_a_computed_value():
     assert forward_stack_temps(g) == 1
     r = b.statements[0].ret_exprs[0]
     assert isinstance(r, Convert) and (r.from_bits, r.to_bits) == (64, 32) and r.operand.op == "Add"
+
+
+def test_low_part_of_an_extension():
+    """Reading back the width that was extended undoes the extension; reading any other width does not."""
+    narrow = ld(-0x18)
+    g, (b,) = graph([st(-0x200, Convert(next(_ids), 32, 64, True, narrow), size=8), Return(next(_ids), [ld(-0x200)])])
+    assert forward_stack_temps(g) == 1
+    assert b.statements[0].ret_exprs[0] is narrow
+    # sign-extended from 16 bits and read as 32: the upper 16 of those are copies of the sign, not gone
+    short = Convert(next(_ids), 64, 16, False, ld(-0x18, 8))
+    wide = Convert(next(_ids), 16, 64, True, short)
+    g, (b,) = graph([st(-0x200, wide, size=8), Return(next(_ids), [ld(-0x200)])])
+    assert forward_stack_temps(g) == 1
+    e = b.statements[0].ret_exprs[0]
+    assert isinstance(e, Convert) and (e.from_bits, e.to_bits) == (64, 32) and e.operand is wide
 
 
 def test_forward_into_a_condition():
@@ -303,13 +325,53 @@ def test_one_load_object_in_two_statements_is_two_reads():
     assert isinstance(b.statements[0], Assignment)
 
 
-def test_wider_read_that_is_not_truncated():
-    g, bs = graph([
-        st(-0x40, ld(-0x18)),
+def test_wider_read_of_a_value_and_a_zero_is_a_zero_extension():
+    """samples/netsky1_vmp: ``v5 = i; v6 = 0; OpenProcess(.., pids[*(long long *)&v5])``."""
+    src = ld(-0x18)
+    g, (b,) = graph([
+        st(-0x40, src),
         st(-0x3c, c(0)),
         Return(next(_ids), [ld(-0x40, 8)]),
     ])
-    _unchanged(g, bs)
+    assert forward_stack_temps(g) == 2
+    (ret,) = b.statements
+    e = ret.ret_exprs[0]
+    assert isinstance(e, Convert) and (e.from_bits, e.to_bits, e.is_signed) == (32, 64, False) and e.operand is src
+    # the zero may be stored first
+    g, (b,) = graph([
+        st(-0x3c, c(0)),
+        st(-0x40, ld(-0x18)),
+        Return(next(_ids), [ld(-0x40, 8)]),
+    ])
+    assert forward_stack_temps(g) == 2 and isinstance(b.statements[0].ret_exprs[0], Convert)
+
+
+def test_wider_read_that_is_not_a_zero_extension():
+    for upper in (
+        [st(-0x3c, c(1))],                                   # not zero
+        [st(-0x3c, ld(-0x10))],                              # not a constant
+        [],                                                  # nothing known about the upper half
+        [st(-0x3c, c(0, 16), size=2)],                       # only part of it
+        [st(-0x3c, c(0)), st(-0x3a, c(7, 16), size=2)],      # zero, then partly overwritten
+    ):
+        g, bs = graph([st(-0x40, ld(-0x18))] + upper + [Return(next(_ids), [ld(-0x40, 8)])])
+        before = [str(x) for x in bs[0].statements]
+        forward_stack_temps(g)
+        after = [str(x) for x in bs[0].statements]
+        assert any("Load(addr=stack_base-64, size=8" in x for x in after), (before, after)
+    # the zero is stored in another block: on some other path it might not be
+    g, bs = graph([st(-0x3c, c(0))], [st(-0x40, ld(-0x18)), Return(next(_ids), [ld(-0x40, 8)])], edges=[(0, 1)])
+    forward_stack_temps(g)
+    assert any("size=8" in str(x) for x in bs[1].statements)
+    # the upper half is read on its own somewhere else: its store is not dead
+    g, bs = graph([
+        st(-0x40, ld(-0x18)),
+        st(-0x3c, c(0)),
+        st(-0x60, ld(-0x40, 8), size=8),
+        Return(next(_ids), [ld(-0x3c), ld(-0x60, 8)]),
+    ])
+    forward_stack_temps(g)
+    assert any(isinstance(x, Store) and x.addr.offset == -0x3c for x in bs[0].statements)
 
 
 def test_guarded_store_disables_the_pass():
@@ -664,7 +726,10 @@ class _Machine:
         if isinstance(e, Load):
             return self.rd(self.ev(e.addr), e.size)
         if isinstance(e, Convert):
-            return self.ev(e.operand) & mask
+            v = self.ev(e.operand)
+            if e.is_signed and e.to_bits > e.from_bits and v >> (e.from_bits - 1) & 1:
+                v |= ~((1 << e.from_bits) - 1)
+            return v & mask
         if isinstance(e, BinaryOp):
             x, y = self.ev(e.operands[0]), self.ev(e.operands[1])
             if e.op == "Add":
@@ -753,8 +818,13 @@ class _Gen:
                             Load(next(_ids), self.reg(self.rbx), 8, "Iend_LE")])
             return src if bits == 64 else Convert(next(_ids), 64, 32, False, src)
         if k == 6:
-            return Convert(next(_ids), 64, 32, False, self.expr(64, depth + 1)) if bits == 32 else \
-                Convert(next(_ids), 32, 64, False, self.expr(32, depth + 1))
+            if bits == 32:
+                return Convert(next(_ids), 64, 32, False, self.expr(64, depth + 1))
+            kind = r.randrange(4)
+            if kind == 0:
+                # a sign extension from a width that nothing reads back
+                return Convert(next(_ids), 16, 64, True, Convert(next(_ids), 64, 16, False, self.expr(64, depth + 1)))
+            return Convert(next(_ids), 32, 64, kind == 1, self.expr(32, depth + 1))
         op = r.choice(["Add", "Sub", "And", "Or", "Xor"])
         return BinaryOp(next(_ids), op, [self.expr(bits, depth + 1), self.expr(bits, depth + 1)], False, bits=bits)
 
@@ -793,10 +863,46 @@ class _Gen:
         return Call(next(_ids), Const(next(_ids), None, 0x401000, 64), calling_convention=CC, args=args,
                     ret_expr=self.reg(self.rax) if r.randrange(2) else None)
 
+    def widened(self):
+        """A 32-bit value and a zero stored side by side and read as one 64-bit value -- or nearly that."""
+        r = self.r
+        off = r.choice([-0x200, -0x1f8, -0x1f0])
+        kind = r.randrange(8)
+        if kind == 0:
+            upper = st(off + 4, c(r.choice([1, 0x400])))             # not zero
+        elif kind == 1:
+            upper = st(off + 4, c(0, 16), size=2)                    # only part of the upper half
+        else:
+            upper = st(off + 4, c(0))
+        out = [st(off, self.expr(32)), upper]
+        if r.randrange(2):
+            out.reverse()
+        if r.randrange(4) == 0:
+            out.insert(r.randrange(3), self.stmt())
+        if r.randrange(8) == 0:
+            # the zero is overwritten, wholly or partly, before the read
+            out.append(st(off + 4, c(5)) if r.randrange(2) else st(off + 6, c(7, 16), size=2))
+        reader = r.randrange(3)
+        if reader == 0:
+            out.append(Assignment(next(_ids), self.reg(self.rax), ld(off, 8)))
+        elif reader == 1:
+            out.append(st(self.slot(PRIVATE, 8), add64(ld(off, 8), c(4, 64)), size=8))
+        else:
+            out.append(Store(next(_ids), self.reg(self.rbx), ld(off, 8), 8, "Iend_LE"))
+        return out
+
     def function(self):
         r = self.r
         self.pool = {32: [], 64: []}
-        body = lambda: [self.stmt() for _ in range(r.randrange(2, 9))]
+
+        def body():
+            out = []
+            for _ in range(r.randrange(2, 9)):
+                if r.randrange(14) == 0:
+                    out += self.widened()
+                else:
+                    out.append(self.stmt())
+            return out
         cond = BinaryOp(next(_ids), "CmpNE", [self.expr(32), c(0)], False, bits=1)
         return graph(
             body(),

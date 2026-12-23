@@ -21,7 +21,9 @@ rewrites three shapes:
   the entire function.  Temporaries are forwarded the same way;
 * **partial read** -- the same, where the only read is of the low part of what was stored (the
   stored expression is truncated), or a wider load that is immediately truncated back to the width
-  of the store (``v0 = x; v1 = 0; ... (int)*(long long *)&v0``);
+  of the store (``v0 = x; v1 = 0; ... (int)*(long long *)&v0``), or a wider load whose upper part
+  was stored as zero right before (``v0 = i; v1 = 0; ... pids[*(long long *)&v0]`` is
+  ``pids[(unsigned long long)i]``);
 * **redundant copy** -- a copy between two locations that already hold the same value, as
   established by an available-copies analysis over the whole function (see further down);
 * **dead storage** -- a store to a slot, or an assignment to a temporary or to one of the flag
@@ -309,6 +311,33 @@ def _no_write_between(fn: _Function, block, i: int, j: int, off: int, size: int)
     return True
 
 
+def _low_part(data, bits: int):
+    """The low `bits` bits of `data`; an extension from exactly that width is simply undone."""
+    if isinstance(data, Expr.Convert) and data.from_bits == bits and data.to_bits > bits \
+            and getattr(data, "from_type", Expr.Convert.TYPE_INT) == Expr.Convert.TYPE_INT \
+            and getattr(data, "to_type", Expr.Convert.TYPE_INT) == Expr.Convert.TYPE_INT:
+        return data.operand
+    return Expr.Convert(None, data.bits, bits, False, data, **data.tags)
+
+
+def _zero_store_above(fn: _Function, block, j: int, off: int, size: int) -> Optional[int]:
+    """
+    The index of the store in front of statement `j` that fills exactly [off, off + size) with zero and is
+    the last write to any of those bytes before `j`; or None.
+    """
+    stmts = block.statements
+    for k in range(j - 1, -1, -1):
+        w = fn.infos[block][k].stack_write
+        if w is None or not _overlap(off, size, w[0], w[1]):
+            continue
+        stmt = stmts[k]
+        if (w == (off, size) and isinstance(stmt, Stmt.Store) and stmt.guard is None
+                and isinstance(stmt.data, Expr.Const) and stmt.data.value == 0):
+            return k
+        return None
+    return None
+
+
 def _reads_until_overwritten(fn: _Function, block, i: int, off: int, size: int):
     """
     Follow the value stored in stack bytes [off, off+size) by statement `i` down the block.
@@ -581,6 +610,7 @@ def _one_round(graph) -> int:
             r_block, j, r_off, r_size, load = reads[0]
             if r_block is not block or j <= i or r_off != off:
                 continue
+            also = None  # a second store that the rewrite makes dead
             if getattr(stmt, "endness", None) != load.endness:
                 continue
             data_facts = info.facts  # a stack store's facts are exactly those of its data
@@ -593,7 +623,7 @@ def _one_round(graph) -> int:
             elif r_size < size and load.endness == "Iend_LE":
                 # only the low part of what was stored is read
                 old = load
-                new = Expr.Convert(None, size * 8, r_size * 8, False, data, **data.tags)
+                new = _low_part(data, r_size * 8)
             elif r_size > size and load.endness == "Iend_LE":
                 # the wider read must be cut back to exactly what was stored, and be the only read of
                 # everything it covers
@@ -601,7 +631,14 @@ def _one_round(graph) -> int:
                     continue
                 old = _find_truncation(stmts[j], load)
                 if old is None or old.to_bits != size * 8:
-                    continue
+                    # read whole.  what lies above the stored value must then be known: a zero stored there
+                    # makes the read a zero extension (a VM widens a 32-bit value by pushing it and a zero
+                    # and popping 64 bits)
+                    also = _zero_store_above(fn, block, j, off + size, r_size - size)
+                    if also is None or also == i:
+                        continue
+                    old = load
+                    new = Expr.Convert(None, size * 8, r_size * 8, False, data, **data.tags)
             else:
                 continue
 
@@ -610,7 +647,10 @@ def _one_round(graph) -> int:
                 continue
             new_list = list(stmts)
             new_list[j] = new_stmt
-            del new_list[i]
+            for dead in sorted({i, also} - {None}, reverse=True):
+                del new_list[dead]
+                changed += 1
+            changed -= 1  # counted again below
             block.statements = new_list
             changed += 1
             break
@@ -908,9 +948,11 @@ def simplify_merged_logic(graph, project=None, kb=None, func_addr=None) -> None:
     # imported here: the peephole package imports the decompiler package
     from .peephole_optimizations.bitwise_canonicalization import BitwiseCanonicalization  # pylint:disable=import-outside-toplevel
     from .peephole_optimizations.remove_redundant_negations import RemoveRedundantNegations  # pylint:disable=import-outside-toplevel
+    from .peephole_optimizations.remove_cascading_conversions import RemoveCascadingConversions  # pylint:disable=import-outside-toplevel
     from .utils import peephole_optimize_exprs  # pylint:disable=import-outside-toplevel
 
-    opts = [cls(project, kb, func_addr) for cls in (BitwiseCanonicalization, RemoveRedundantNegations)]
+    opts = [cls(project, kb, func_addr)
+            for cls in (BitwiseCanonicalization, RemoveRedundantNegations, RemoveCascadingConversions)]
     for block in graph.nodes():
         if getattr(block, "statements", None):
             peephole_optimize_exprs(block, opts)
