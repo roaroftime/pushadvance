@@ -15,20 +15,18 @@ handler-address comparison. This fork recovers the source-level condition.
 | just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
 | just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 == 5)` |
 | loop_themida | Themida Fish | flag blob | `for (v0 = 0; v0 < 5; …)` |
-| loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 20 lines, `for (v3 = 0; v3 < 5; v3 = v1)` |
-| loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | `for (v6 = 0; v6 < 5; v6 = v3)` |
-| hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 38 lines, `for (v1 = 0; table[v1]; v1 = v0) { …; if (v7) {…} }` |
+| loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
+| loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
+| hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
 Each matches the original source (`if (input == 5) … else …`,
 `for (i = 0; i < 5; i++) k = k + 1;`). `loop_vmp` in full:
 
 ```c
     v2 = 0;
-    for (v3 = 0; v3 < 5; v3 = v1)
+    for (v3 = 0; v3 < 5; v3 += 1)
     {
-        v0 = v2 + 1;
-        v2 = v0;
-        v1 = v3 + 1;
+        v2 += 1;
     }
     printf(&g_14001ad08, v2);
 ```
@@ -51,7 +49,7 @@ for (i = 0; Inf_Drives[i]; i++) {
 and the fork's output for the virtualized binary is
 
 ```c
-    for (v1 = 0; *((int *)((char *)&g_405000 + 0x4 * v1)); v1 = v0)
+    for (v1 = 0; *((int *)((char *)&g_405000 + 0x4 * v1)); v1 += 1)
     {
         memset(&v5, NULL, 0x100);
         memset(&v4, NULL, 0x100);
@@ -67,7 +65,6 @@ and the fork's output for the virtualized binary is
             SetFileAttributesA(&v5, 8194);
             SetFileAttributesA(&v4, 8194);
         }
-        v0 = v1 + 1;
     }
 ```
 
@@ -198,6 +195,59 @@ and widening `Convert`; `Neg` fixed to be arithmetic negation (was bitwise
 `~`); two `import ipdb; ipdb.set_trace()` statements that hang a headless run
 removed.
 
+### 5. `stack_temp_forwarding.py` — the VM's scratch slots
+
+A devirtualised function keeps the virtual machine's scratch slots as ordinary
+stack variables: `k = k + 1` comes out as `v0 = v2 + 1; v2 = v0;` and a loop
+counter as `for (v3 = 0; v3 < 5; v3 = v1) { …; v1 = v3 + 1; }`. The
+decompiler's own simplifications do not remove stores to memory they cannot
+prove dead. This pass runs on the final AIL graph, where the whole function is
+visible, and does three things:
+
+* a slot stored once in a block whose only read *in the entire function* is an
+  identical load later in the same block: the load is replaced by the stored
+  expression and the store removed;
+* the same where the read and the store differ in width: a read of the low
+  part of what was stored (the stored expression is truncated), or a wider
+  load immediately truncated back to the stored width (`v0 = x; v1 = 0; …
+  (int)*(long long *)&v0`);
+* storage whose value never reaches a statement with an effect: stores to
+  private slots, assignments to temporaries, and assignments to the flag
+  registers (direction, ID and AC flags, the flag thunk). This is a
+  mark-and-sweep over the whole function, so values that only feed each other
+  go too. A VM restores a saved flags word before every native call and saves
+  it again afterwards, which leaves a chain like
+  `v16 = (v0 >> 10 == 1 ? -1 : 1); … v3 = flags | v16 & 0x400 | …; v0 = v3`
+  circling through every loop long after the condition those flags were
+  computed for has been recovered. Liveness is flow-insensitive: a kept
+  statement keeps every writer of what it reads, wherever that writer is.
+  General-purpose registers are never touched.
+
+A slot qualifies only if it is private to the function: a local, strictly
+below every stack address that is used as a value anywhere in the function (an
+escaped address can reach what is at or above it, not what is below), in a
+function whose call sites are all resolved, so that whatever a callee takes
+from the stack is visible in the call. At an unresolved call site a "dead"
+store may be an outgoing stack argument, and the whole function is left
+alone. The stored expression is moved down to its use only if nothing in
+between can change what it reads: no store to a slot it loads, no call or
+store through a pointer if it loads memory that is not private, no call or
+assignment if it reads a register. Statements are replaced, never mutated;
+anything the pass does not model (guarded stores, unknown statement kinds)
+makes it give up for the function. `decompiler.FORWARD_STACK_TEMPS = False`
+turns it off.
+
+`loop_vmp` becomes
+
+```c
+    v2 = 0;
+    for (v3 = 0; v3 < 5; v3 += 1)
+    {
+        v2 += 1;
+    }
+    printf(&g_14001ad08, v2);
+```
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
@@ -287,8 +337,6 @@ instead of two. The passes add no measurable time (62 s with, 62 s without, on
   be proven dead because the address is passed to the call.
 * Opaque predicates: the evaluator already detects conditions that are constant
   along the block; the pass currently leaves them alone.
-* Reads spanning two adjacent stores (`v0 = v5; v1 = 0; v2 = *(long long *)&v0`
-  in `loop_ultra_vmp`) are evaluated correctly but not rewritten.
 * Parity and auxiliary-carry flags, shift/rotate/multiply `cc_op`s are not
   modelled (they evaluate to unknown).
 * The structurer's sensitivity to successor order is worked around by fixing

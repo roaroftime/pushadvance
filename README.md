@@ -1,6 +1,6 @@
 # PUSHAN artifact release
 
-> **This is a fork** ([roaroftime/pushadvance](https://github.com/roaroftime/pushadvance)) that adds recovery of
+> **This is a fork** ([roaroftime/pushandvance](https://github.com/roaroftime/pushandvance)) that adds recovery of
 > source-level branch conditions on top of upstream's CFG recovery: a VMProtect-virtualized
 > `for (i = 0; i < 5; i++) k = k + 1;` now decompiles to that loop instead of a hundred lines of VM-stack
 > arithmetic. See [DEVIRT_NOTES.md](DEVIRT_NOTES.md) for what was added, how it is checked, and

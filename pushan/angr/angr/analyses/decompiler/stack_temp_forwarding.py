@@ -1,0 +1,520 @@
+"""
+Forward single-use stack temporaries and drop stack stores nobody reads.
+
+A devirtualised function keeps the virtual machine's scratch slots as ordinary stack
+variables, so ``k = k + 1`` comes out as ::
+
+    v0 = v2 + 1;
+    v2 = v0;
+
+and a loop counter as ``for (v3 = 0; v3 < 5; v3 = v1) { ...; v1 = v3 + 1; }``.  The decompiler's own
+simplifications leave stack stores alone unless they can prove them dead, which they cannot for
+memory.  This pass works on the final AIL graph, where the whole function is visible, and
+rewrites three shapes:
+
+* **forward** -- a stack slot is stored once in a block and its only read *in the entire function*
+  is an identical load later in the same block: the load is replaced by the stored expression
+  and the store removed;
+* **partial read** -- the same, where the only read is of the low part of what was stored (the
+  stored expression is truncated), or a wider load that is immediately truncated back to the width
+  of the store (``v0 = x; v1 = 0; ... (int)*(long long *)&v0``);
+* **dead storage** -- a store to a slot, or an assignment to a temporary or to one of the flag
+  registers (the direction, ID and AC flags and the flag thunk), whose value never reaches a
+  statement with an effect.  This is a mark-and-sweep over the whole function, so it also removes
+  values that only feed each other: the flag words a VM re-assembles around every native call
+  (``v16 = (v0 >> 10 == 1 ? -1 : 1); ... v3 = flags | v16 & 0x400 | ...; v0 = v3``) keep each other
+  alive in a loop long after the condition they were computed for has been recovered.
+
+All three need the slot to be private to the function.  A slot counts as private only if
+
+* it lies strictly below every stack address that is used as a value anywhere in the function
+  (an address that escapes may be used to reach anything at or above it, never below), and
+* it is a local (negative offset from the stack base), and
+* every call site in the function is resolved: it has its arguments spelled out, or a
+  prototype that passes everything in registers.  What a callee reads from the stack is then
+  visible in the call.  At an unresolved call site a "dead" store may be an outgoing stack
+  argument, and the function is left untouched.
+
+Moving the stored expression down to its use is allowed only if nothing in between can change
+what it reads; see `_movable`.
+"""
+from collections import defaultdict
+from typing import Dict, List, Optional, Set, Tuple
+import logging
+
+from ailment import Expr, Stmt
+
+from ...calling_conventions import SimRegArg
+
+_l = logging.getLogger(name=__name__)
+
+MAX_ROUNDS = 64
+MAX_EXPR_NODES = 200  # do not duplicate/move huge expressions
+
+
+class _GiveUp(Exception):
+    """Something in the function is not understood; change nothing."""
+
+
+class _Facts:
+    """What a statement (or an expression) reads and writes."""
+
+    __slots__ = ("stack_reads", "other_loads", "regs", "tmps", "calls", "escapes", "nodes")
+
+    def __init__(self):
+        self.stack_reads: List[Tuple[int, int, object]] = []  # (offset, size, Load object)
+        self.other_loads = 0
+        self.regs: Set[Tuple[int, int]] = set()  # (reg_offset, size)
+        self.tmps: Set[int] = set()
+        self.calls = 0
+        self.escapes: Set[int] = set()
+        self.nodes = 0
+
+
+def _walk(expr, facts: _Facts) -> None:
+    """Collect what `expr` (used as a value) reads."""
+    facts.nodes += 1
+    if isinstance(expr, Expr.Const):
+        return
+    if isinstance(expr, Expr.StackBaseOffset):
+        facts.escapes.add(expr.offset)
+        return
+    if isinstance(expr, Expr.BasePointerOffset):
+        raise _GiveUp("pointer relative to a base other than the stack: %s" % (expr,))
+    if isinstance(expr, Expr.Tmp):
+        facts.tmps.add(expr.tmp_idx)
+        return
+    if isinstance(expr, Expr.Register):
+        facts.regs.add((expr.reg_offset, expr.size))
+        return
+    if isinstance(expr, Expr.Load):
+        if expr.guard is not None or expr.alt is not None:
+            raise _GiveUp("guarded load")
+        if isinstance(expr.addr, Expr.StackBaseOffset):
+            facts.stack_reads.append((expr.addr.offset, expr.size, expr))
+            facts.nodes += 1
+        else:
+            facts.other_loads += 1
+            _walk(expr.addr, facts)
+        return
+    if isinstance(expr, (Expr.UnaryOp, Expr.BinaryOp, Expr.TernaryOp)):  # includes Convert and Reinterpret
+        for operand in expr.operands:
+            _walk(operand, facts)
+        return
+    if isinstance(expr, Expr.ITE):
+        _walk(expr.cond, facts)
+        _walk(expr.iftrue, facts)
+        _walk(expr.iffalse, facts)
+        return
+    if isinstance(expr, Expr.DirtyExpression):
+        _walk(expr.dirty_expr, facts)
+        return
+    if isinstance(expr, Expr.VEXCCallExpression):
+        for operand in expr.operands:
+            _walk(operand, facts)
+        return
+    if isinstance(expr, Stmt.Call):
+        _walk_call(expr, facts)
+        return
+    raise _GiveUp("expression of type %s" % type(expr).__name__)
+
+
+def _walk_call(call, facts: _Facts) -> None:
+    facts.calls += 1
+    if call.calling_convention is None and call.prototype is None:
+        # the call site was not resolved, so what the callee takes from the stack is unknown
+        raise _GiveUp("unresolved call site: %s" % (call,))
+    if call.args is None:
+        # no argument expressions: fine as long as the prototype says nothing is passed on the stack
+        if call.calling_convention is None or call.prototype is None:
+            raise _GiveUp("unresolved call site: %s" % (call,))
+        try:
+            locs = call.calling_convention.arg_locs(call.prototype)
+        except Exception as ex:  # pylint:disable=broad-except
+            raise _GiveUp("cannot tell the argument locations of %s" % (call,)) from ex
+        if any(not isinstance(loc, SimRegArg) for loc in locs):
+            raise _GiveUp("call with stack arguments that are not spelled out: %s" % (call,))
+        if isinstance(call.target, Expr.Expression):
+            _walk(call.target, facts)
+        return
+    if isinstance(call.target, Expr.Expression):
+        _walk(call.target, facts)
+    for arg in call.args:
+        _walk(arg, facts)
+
+
+class _StmtInfo:
+    """Reads and writes of one statement."""
+
+    __slots__ = ("facts", "stack_write", "other_store", "reg_writes", "tmp_writes", "is_call")
+
+    def __init__(self):
+        self.facts = _Facts()
+        self.stack_write: Optional[Tuple[int, int]] = None
+        self.other_store = False
+        self.reg_writes: Set[Tuple[int, int]] = set()
+        self.tmp_writes: Set[int] = set()
+        self.is_call = False
+
+
+def _dst(dst, info: _StmtInfo) -> None:
+    if isinstance(dst, Expr.Register):
+        info.reg_writes.add((dst.reg_offset, dst.size))
+    elif isinstance(dst, Expr.Tmp):
+        info.tmp_writes.add(dst.tmp_idx)
+    else:
+        raise _GiveUp("assignment to %s" % type(dst).__name__)
+
+
+def _stmt_info(stmt) -> _StmtInfo:
+    info = _StmtInfo()
+    f = info.facts
+    if isinstance(stmt, Stmt.Label):
+        pass
+    elif isinstance(stmt, Stmt.Assignment):
+        _dst(stmt.dst, info)
+        _walk(stmt.src, f)
+    elif isinstance(stmt, Stmt.Store):
+        if stmt.guard is not None:
+            raise _GiveUp("guarded store")
+        if isinstance(stmt.addr, Expr.StackBaseOffset):
+            if not isinstance(stmt.size, int):
+                raise _GiveUp("store of symbolic size")
+            info.stack_write = (stmt.addr.offset, stmt.size)
+        else:
+            info.other_store = True
+            _walk(stmt.addr, f)
+        _walk(stmt.data, f)
+    elif isinstance(stmt, Stmt.Call):
+        info.is_call = True
+        _walk_call(stmt, f)
+        for ret in (stmt.ret_expr, stmt.fp_ret_expr):
+            if ret is not None:
+                _dst(ret, info)
+    elif isinstance(stmt, Stmt.ConditionalJump):
+        _walk(stmt.condition, f)
+        for target in (stmt.true_target, stmt.false_target):
+            if isinstance(target, Expr.Expression):
+                _walk(target, f)
+    elif isinstance(stmt, Stmt.Jump):
+        if isinstance(stmt.target, Expr.Expression):
+            _walk(stmt.target, f)
+    elif isinstance(stmt, Stmt.Return):
+        for e in stmt.ret_exprs or []:
+            _walk(e, f)
+    else:
+        raise _GiveUp("statement of type %s" % type(stmt).__name__)
+    return info
+
+
+def _overlap(a: int, n: int, b: int, m: int) -> bool:
+    return a < b + m and b < a + n
+
+
+def _regs_overlap(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    return _overlap(a[0], a[1], b[0], b[1])
+
+
+class _Function:
+    """Function-wide view of the graph."""
+
+    def __init__(self, graph):
+        self.blocks = list(graph.nodes())
+        self.infos: Dict[object, List[_StmtInfo]] = {}
+        self.reads_by_byte: Dict[int, List[Tuple[object, int, int, int, object]]] = defaultdict(list)
+        escapes: Set[int] = set()
+        for block in self.blocks:
+            infos = [_stmt_info(s) for s in block.statements]
+            self.infos[block] = infos
+            for idx, info in enumerate(infos):
+                escapes |= info.facts.escapes
+                for off, size, load in info.facts.stack_reads:
+                    rec = (block, idx, off, size, load)
+                    for byte in range(off, off + size):
+                        self.reads_by_byte[byte].append(rec)
+        self.lowest_escape = min(escapes) if escapes else None
+
+    def private(self, off: int, size: int) -> bool:
+        if off + size > 0:
+            return False
+        return self.lowest_escape is None or off + size <= self.lowest_escape
+
+    def reads_of(self, off: int, size: int):
+        seen, out = set(), []
+        for byte in range(off, off + size):
+            for rec in self.reads_by_byte.get(byte, ()):
+                if id(rec[4]) not in seen:
+                    seen.add(id(rec[4]))
+                    out.append(rec)
+        return out
+
+
+def _movable(fn: _Function, block, i: int, j: int, expr_facts: _Facts) -> bool:
+    """
+    Can an expression evaluated at statement `i` be evaluated just before statement `j` (i < j) instead?
+    """
+    if expr_facts.calls or expr_facts.nodes > MAX_EXPR_NODES:
+        return False
+    reads_exposed = expr_facts.other_loads > 0 or any(
+        not fn.private(off, size) for off, size, _ in expr_facts.stack_reads)
+    infos = fn.infos[block]
+    for k in range(i + 1, j):
+        info = infos[k]
+        if info.is_call or info.facts.calls:
+            # a callee may write anything that is not private, and defines registers
+            if reads_exposed or expr_facts.regs:
+                return False
+        if info.other_store and reads_exposed:
+            return False
+        if info.stack_write is not None:
+            w_off, w_size = info.stack_write
+            if any(_overlap(off, size, w_off, w_size) for off, size, _ in expr_facts.stack_reads):
+                return False
+        if info.reg_writes and any(_regs_overlap(r, w) for r in expr_facts.regs for w in info.reg_writes):
+            return False
+        if info.tmp_writes & expr_facts.tmps:
+            return False
+    return True
+
+
+def _no_write_between(fn: _Function, block, i: int, j: int, off: int, size: int) -> bool:
+    for k in range(i + 1, j):
+        w = fn.infos[block][k].stack_write
+        if w is not None and _overlap(off, size, w[0], w[1]):
+            return False
+    return True
+
+
+def _find_truncation(node, load):
+    """The Convert node that truncates `load` directly, if `load` is used that way inside `node`."""
+    if isinstance(node, Expr.Convert) and node.operand is load:
+        return node if node.to_bits < node.from_bits else None
+    children = []
+    if isinstance(node, (Expr.UnaryOp, Expr.BinaryOp, Expr.TernaryOp, Expr.VEXCCallExpression)):
+        children = list(node.operands)
+    elif isinstance(node, Expr.Load):
+        children = [node.addr]
+    elif isinstance(node, Expr.ITE):
+        children = [node.cond, node.iftrue, node.iffalse]
+    elif isinstance(node, Expr.DirtyExpression):
+        children = [node.dirty_expr]
+    elif isinstance(node, Stmt.Call):
+        children = [a for a in (node.args or [])] + ([node.target] if isinstance(node.target, Expr.Expression) else [])
+    elif isinstance(node, Stmt.Assignment):
+        children = [node.src]
+    elif isinstance(node, Stmt.Store):
+        children = [node.addr, node.data]
+    elif isinstance(node, Stmt.ConditionalJump):
+        children = [node.condition]
+    elif isinstance(node, Stmt.Return):
+        children = list(node.ret_exprs or [])
+    for child in children:
+        if isinstance(child, (Expr.Expression, Stmt.Call)):
+            r = _find_truncation(child, load)
+            if r is not None:
+                return r
+    return None
+
+
+def _replace_in_stmt(stmt, old, new, off: int, size: int):
+    """
+    `stmt` with `old` replaced by `new`, or None if afterwards it would still read stack bytes [off, off+size).
+    """
+    try:
+        replaced, new_stmt = stmt.replace(old, new)
+    except Exception:  # pylint:disable=broad-except
+        return None
+    if not replaced or new_stmt is None:
+        return None
+    try:
+        info = _stmt_info(new_stmt)
+    except _GiveUp:
+        return None
+    new_reads = {id(load) for _, _, load in _facts_of(new).stack_reads}
+    for r_off, r_size, load in info.facts.stack_reads:
+        if _overlap(off, size, r_off, r_size) and id(load) not in new_reads:
+            return None
+    return new_stmt
+
+
+def _facts_of(expr) -> _Facts:
+    f = _Facts()
+    _walk(expr, f)
+    return f
+
+
+# Registers that carry no value across a call or a return in compiled code.  The devirtualised code
+# assigns them because the VM restores a saved flags word before every native call.
+FLAG_REGISTER_NAMES = ("d", "id", "ac", "cc_op", "cc_dep1", "cc_dep2", "cc_ndep")
+
+
+def flag_register_ranges(arch) -> List[Tuple[int, int]]:
+    """(offset, size) of the registers of `arch` whose assignments may be removed when nothing reads them."""
+    out = []
+    for name in FLAG_REGISTER_NAMES:
+        if name in arch.registers:
+            out.append(tuple(arch.registers[name]))
+    return out
+
+
+def _is_flag_register(reg: Tuple[int, int], flag_regs) -> bool:
+    return any(off <= reg[0] and reg[0] + reg[1] <= off + size for off, size in flag_regs)
+
+
+def _sweep_dead(graph, flag_regs=()) -> int:
+    """
+    Remove stores to private stack slots and assignments to temporaries and flag registers whose values
+    never reach a statement with an effect.  Returns the number of statements removed.
+
+    Liveness is flow-insensitive: a statement that is kept keeps every store to the bytes it loads and
+    every assignment to the temporaries and flag registers it reads, wherever they are.
+    """
+    fn = _Function(graph)
+    stmts = []  # (block, index, info, removable)
+    writers_by_byte = defaultdict(list)
+    writers_by_tmp = defaultdict(list)
+    reg_writers = []
+    for block in fn.blocks:
+        for idx, info in enumerate(fn.infos[block]):
+            stmt = block.statements[idx]
+            removable = False
+            if not info.facts.calls and not info.is_call:
+                if isinstance(stmt, Stmt.Store) and info.stack_write is not None:
+                    removable = fn.private(*info.stack_write)
+                elif isinstance(stmt, Stmt.Assignment):
+                    if info.tmp_writes:
+                        removable = True
+                    elif info.reg_writes:
+                        removable = all(_is_flag_register(r, flag_regs) for r in info.reg_writes)
+            n = len(stmts)
+            stmts.append((block, idx, info, removable))
+            if removable:
+                if info.stack_write is not None:
+                    off, size = info.stack_write
+                    for byte in range(off, off + size):
+                        writers_by_byte[byte].append(n)
+                for t in info.tmp_writes:
+                    writers_by_tmp[t].append(n)
+                if info.reg_writes:
+                    reg_writers.append(n)
+    if not any(removable for _, _, _, removable in stmts):
+        return 0
+
+    live = [not removable for _, _, _, removable in stmts]
+    work = [n for n, is_live in enumerate(live) if is_live]
+
+    def keep(n):
+        if not live[n]:
+            live[n] = True
+            work.append(n)
+
+    while work:
+        info = stmts[work.pop()][2]
+        for off, size, _ in info.facts.stack_reads:
+            for byte in range(off, off + size):
+                for n in writers_by_byte.get(byte, ()):
+                    keep(n)
+        for t in info.facts.tmps:
+            for n in writers_by_tmp.get(t, ()):
+                keep(n)
+        if info.facts.regs:
+            for n in reg_writers:
+                if not live[n] and any(_regs_overlap(r, w) for r in info.facts.regs for w in stmts[n][2].reg_writes):
+                    keep(n)
+
+    dead_by_block = defaultdict(set)
+    for n, (block, idx, _, _) in enumerate(stmts):
+        if not live[n]:
+            dead_by_block[block].add(idx)
+    for block, dead in dead_by_block.items():
+        block.statements = [st for i, st in enumerate(block.statements) if i not in dead]
+    return sum(len(d) for d in dead_by_block.values())
+
+
+def _one_round(graph) -> int:
+    """Apply at most one rewrite per block.  Returns the number of rewrites."""
+    fn = _Function(graph)
+    changed = 0
+    for block in fn.blocks:
+        stmts = block.statements
+        infos = fn.infos[block]
+        for i, stmt in enumerate(stmts):
+            info = infos[i]
+            if info.stack_write is None or not isinstance(stmt, Stmt.Store):
+                continue
+            off, size = info.stack_write
+            if not fn.private(off, size):
+                continue
+            data = stmt.data
+            if getattr(data, "bits", None) != size * 8:
+                continue
+            reads = fn.reads_of(off, size)
+
+            # dead store
+            if not reads:
+                if info.facts.calls:
+                    continue
+                block.statements = stmts[:i] + stmts[i + 1:]
+                changed += 1
+                break
+
+            if len(reads) != 1:
+                continue
+            r_block, j, r_off, r_size, load = reads[0]
+            if r_block is not block or j <= i or r_off != off:
+                continue
+            if getattr(stmt, "endness", None) != load.endness:
+                continue
+            data_facts = info.facts  # a stack store's facts are exactly those of its data
+            if not _no_write_between(fn, block, i, j, off, size) or not _movable(fn, block, i, j, data_facts):
+                continue
+
+            new = data
+            if r_size == size:
+                old = load
+            elif r_size < size and load.endness == "Iend_LE":
+                # only the low part of what was stored is read
+                old = load
+                new = Expr.Convert(None, size * 8, r_size * 8, False, data, **data.tags)
+            elif r_size > size and load.endness == "Iend_LE":
+                # the wider read must be cut back to exactly what was stored, and be the only read of
+                # everything it covers
+                if not fn.private(r_off, r_size) or len(fn.reads_of(r_off, r_size)) != 1:
+                    continue
+                old = _find_truncation(stmts[j], load)
+                if old is None or old.to_bits != size * 8:
+                    continue
+            else:
+                continue
+
+            new_stmt = _replace_in_stmt(stmts[j], old, new, off, size)
+            if new_stmt is None:
+                continue
+            new_list = list(stmts)
+            new_list[j] = new_stmt
+            del new_list[i]
+            block.statements = new_list
+            changed += 1
+            break
+    return changed
+
+
+def forward_stack_temps(graph, arch=None) -> int:
+    """
+    Rewrite the AIL graph in place (statement lists of its blocks are replaced, statements are not mutated).
+
+    :param arch: The architecture; when given, dead assignments to its flag registers are removed too.
+    :return:     The number of statements removed.
+    """
+    total = 0
+    flag_regs = flag_register_ranges(arch) if arch is not None else ()
+    try:
+        for _ in range(MAX_ROUNDS):
+            n = _sweep_dead(graph, flag_regs)
+            n += _one_round(graph)
+            if not n:
+                break
+            total += n
+    except _GiveUp as ex:
+        _l.debug("Stack temporaries were not forwarded: %s", ex)
+    return total

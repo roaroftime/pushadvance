@@ -22,6 +22,7 @@ from .decompilation_options import DecompilationOption
 from .decompilation_cache import DecompilationCache
 from .utils import remove_labels
 from .sequence_walker import SequenceWalker
+from .stack_temp_forwarding import forward_stack_temps
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from .structured_codegen.c import CStructuredCodeGenerator
 
 l = logging.getLogger(name=__name__)
+
+# set to False to keep the VM's stack temporaries exactly as the simplifications left them
+FORWARD_STACK_TEMPS = True
 
 _PEEPHOLE_OPTIMIZATIONS_TYPE = Optional[
     Iterable[Union[Type["PeepholeOptimizationStmtBase"], Type["PeepholeOptimizationExprBase"]]]
@@ -194,6 +198,13 @@ class Decompiler(Analysis):
         if clinic.graph is None:
             # the function is empty
             return
+
+        # forward single-use stack temporaries and drop stack stores nobody reads
+        if FORWARD_STACK_TEMPS:
+            try:
+                forward_stack_temps(clinic.graph, arch=self.project.arch)
+            except Exception:  # pylint:disable=broad-except
+                l.warning("Forwarding stack temporaries failed; continuing without it.", exc_info=True)
 
         # structuring must not depend on the order in which earlier passes happened to touch the blocks
         clinic.graph = canonicalize_graph_order(clinic.graph)
