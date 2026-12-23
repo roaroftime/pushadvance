@@ -227,15 +227,18 @@ class _Function:
     def __init__(self, graph):
         self.blocks = list(graph.nodes())
         self.infos: Dict[object, List[_StmtInfo]] = {}
-        self.reads_by_byte: Dict[int, List[Tuple[object, int, int, int, object]]] = defaultdict(list)
+        self.reads_by_byte: Dict[int, List[tuple]] = defaultdict(list)
         escapes: Set[int] = set()
         for block in self.blocks:
             infos = [_stmt_info(s) for s in block.statements]
             self.infos[block] = infos
             for idx, info in enumerate(infos):
                 escapes |= info.facts.escapes
-                for off, size, load in info.facts.stack_reads:
-                    rec = (block, idx, off, size, load)
+                for n, (off, size, load) in enumerate(info.facts.stack_reads):
+                    # one record per occurrence.  the propagator re-uses expression objects, so the same Load
+                    # object can stand in several statements (or twice in one): occurrences are told apart by
+                    # where they are, never by object identity
+                    rec = (block, idx, off, size, load, n)
                     for byte in range(off, off + size):
                         self.reads_by_byte[byte].append(rec)
         self.lowest_escape = min(escapes) if escapes else None
@@ -254,12 +257,14 @@ class _Function:
         return self.lowest_escape is None or off + size <= self.lowest_escape
 
     def reads_of(self, off: int, size: int):
+        """Every occurrence of a load overlapping stack bytes [off, off+size): (block, index, off, size, Load)."""
         seen, out = set(), []
         for byte in range(off, off + size):
             for rec in self.reads_by_byte.get(byte, ()):
-                if id(rec[4]) not in seen:
-                    seen.add(id(rec[4]))
-                    out.append(rec)
+                key = (id(rec[0]), rec[1], rec[5])
+                if key not in seen:
+                    seen.add(key)
+                    out.append(rec[:5])
         return out
 
 

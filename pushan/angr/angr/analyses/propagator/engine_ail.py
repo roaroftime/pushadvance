@@ -351,13 +351,45 @@ class SimEnginePropagatorAIL(
                 new_jump_stmt,
             )
 
+    def _clobber_pointed_stack_variable(self, arg, value) -> None:
+        """
+        A callee that is handed the address of a stack variable may write it.
+
+        Nothing defined the variable at the call before, so on a path that goes through ``scanf("%llu", &n)`` the
+        variable simply did not exist in the state.  Where that path meets one that assigns it -- the header of
+        ``while (n) { ...; n = t; }`` -- the merge kept the assigned value for both, and ``n`` in the loop test was
+        replaced by ``t``, which on entry to the loop is whatever the scratch slot happens to hold.  Give the
+        variable an explicit unknown value at the call instead.
+        """
+        offset = None
+        for candidate in (value.one_expr if value is not None else None, arg):
+            while isinstance(candidate, Expr.Convert):
+                candidate = candidate.operand
+            if isinstance(candidate, Expr.StackBaseOffset):
+                offset = candidate.offset
+                break
+        if offset is None:
+            return
+        size = self.arch.bytes
+        unknown = Expr.Load(
+            None, Expr.StackBaseOffset(None, self.arch.bits, offset), size, self.arch.memory_endness
+        )
+        self.state.store_stack_variable(
+            offset,
+            PropValue.from_value_and_details(
+                self.state.top(size * self.arch.byte_width), size, unknown, self._codeloc()
+            ),
+            endness=self.arch.memory_endness,
+        )
+
     def _ail_handle_Call(self, expr_stmt: Stmt.Call):
         if isinstance(expr_stmt.target, Expr.Expression):
             _ = self._expr(expr_stmt.target)
 
         if expr_stmt.args:
             for arg in expr_stmt.args:
-                _ = self._expr(arg)
+                arg_value = self._expr(arg)
+                self._clobber_pointed_stack_variable(arg, arg_value)
 
         if expr_stmt.ret_expr is not None:
             if isinstance(expr_stmt.ret_expr, Expr.Register):

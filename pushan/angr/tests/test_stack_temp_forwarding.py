@@ -272,6 +272,37 @@ def test_pointer_load_and_a_store_to_an_escaped_slot_in_between():
     assert isinstance(b.statements[-1].ret_exprs[0].operands[0], Load)
 
 
+def test_one_load_object_in_two_statements_is_two_reads():
+    """The propagator re-uses expression objects.  samples/smt_no_solve_vmp:
+
+        t = h >> 3;  a = ~t;  b = ~(h | t);  ...        with both reads of t the *same* Load object
+
+    Counting reads by object identity saw one reader, forwarded into it and dropped the store."""
+    shared = ld(-0x60, 8)
+    g, (b,) = graph([
+        st(-0x60, BinaryOp(next(_ids), "Shr", [ld(-0x28, 8), c(3, 8)], False, bits=64), size=8),
+        st(-0x50, UnaryOp(next(_ids), "BitwiseNeg", shared), size=8),
+        st(-0x58, UnaryOp(next(_ids), "BitwiseNeg", BinaryOp(next(_ids), "Or", [ld(-0x28, 8), shared], False, bits=64)),
+           size=8),
+        Return(next(_ids), [add(ld(-0x50, 8), ld(-0x58, 8))]),
+    ])
+    forward_stack_temps(g)
+    stores = [x.addr.offset for x in b.statements if isinstance(x, Store)]
+    assert -0x60 in stores, "the value still has two readers"
+    # twice in one statement is two reads as well
+    shared = ld(-0x60, 8)
+    g, (b,) = graph([st(-0x60, add(ld(-0x28, 8), c(1, 64)), size=8), Return(next(_ids), [add(shared, shared)])])
+    forward_stack_temps(g)
+    assert len(b.statements) == 2 and isinstance(b.statements[0], Store)
+    # and a shared temporary node
+    t = Tmp(next(_ids), None, 5, 64)
+    g, (b,) = graph([Assignment(next(_ids), Tmp(next(_ids), None, 5, 64), ld(-0x28, 8)),
+                     Store(next(_ids), Register(next(_ids), None, 24, 64), t, 8, "Iend_LE"),
+                     Return(next(_ids), [t])])
+    forward_stack_temps(g)
+    assert isinstance(b.statements[0], Assignment)
+
+
 def test_wider_read_that_is_not_truncated():
     g, bs = graph([
         st(-0x40, ld(-0x18)),
@@ -604,6 +635,7 @@ class _Gen:
     def __init__(self, rng, arch):
         self.r = rng
         self.rax, self.rbx, self.d = (arch.registers[n][0] for n in ("rax", "rbx", "d"))
+        self.pool = {32: [], 64: []}  # expression objects already used somewhere in the function
 
     def reg(self, off):
         return Register(next(_ids), None, off, 64)
@@ -612,6 +644,16 @@ class _Gen:
         return self.r.choice([o for o in pool if o % size == 0])
 
     def expr(self, bits, depth=0):
+        r = self.r
+        # the propagator re-uses expression objects: now and then hand out one that is already in use
+        if self.pool[bits] and r.randrange(6) == 0:
+            return r.choice(self.pool[bits])
+        e = self._expr(bits, depth)
+        if isinstance(e, (Load, Tmp)) and len(self.pool[bits]) < 12:
+            self.pool[bits].append(e)
+        return e
+
+    def _expr(self, bits, depth=0):
         r = self.r
         k = r.randrange(12 if depth < 3 else 6)
         if k == 0:
@@ -654,6 +696,7 @@ class _Gen:
 
     def function(self):
         r = self.r
+        self.pool = {32: [], 64: []}
         body = lambda: [self.stmt() for _ in range(r.randrange(2, 9))]
         cond = BinaryOp(next(_ids), "CmpNE", [self.expr(32), c(0)], False, bits=1)
         return graph(

@@ -17,6 +17,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_themida | Themida Fish | flag blob, loop body and `printf` argument missing | `for (v0 = 0; v0 < 5; v0 += 1) { v1 += 1; }` |
 | loop_vmp | VMProtect | 108 lines, `while (true)` + opaque `break` | 16 lines, `for (v3 = 0; v3 < 5; v3 += 1) { v2 += 1; }` |
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
+| smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 28 lines, `for (; v4; v4 = v4 / 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v0 = v3 >> 3; v3 ^= v0; }` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 40 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { …; if (!v14) break; … }` |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 
@@ -256,7 +257,13 @@ Planting any of five bugs in the pass (ignoring an intervening write, moving
 an expression past something that changes it, ignoring escapes, a wrong
 overlap test, sweeping general-purpose registers) makes it fail. It has also
 earned its keep: it found that a load through a pointer was being moved past
-a direct store to an address-taken slot the pointer could refer to.
+a direct store to an address-taken slot the pointer could refer to. What it
+missed at first is instructive too. The propagator re-uses expression objects,
+so one `Load` object can stand in several statements; the pass told reads
+apart by object identity, saw one reader where there were two, and dropped a
+store in `smt_no_solve_vmp`. The fuzzer built a fresh object for every load
+and could not see that. Reads are now counted per occurrence, and the fuzzer
+hands out shared objects (and fails if the identity-based count is put back).
 
 `loop_vmp` becomes
 
@@ -425,6 +432,15 @@ turn the `INVALID_HANDLE_VALUE` test of `newstar_infect_vmp` from
   branch became `if (0)`. The constant is now truncated to the narrow width.
   The equality rule of section 8 exposed it by moving a (larger) table base
   across a comparison in `just_if_vmp`; the replay sweep caught it.
+* **A variable passed to a call by address had no definition at the call**
+  (`analyses/propagator/engine_ail.py`). `smt_no_solve_vmp` is
+  `scanf("%llu", &n); while (n != 0) { …; t = n / 10; n = t; }`. On the path
+  from `scanf` the propagator's state had no `n` at all; at the loop header it
+  met the back edge's `n == t`, the merge kept that for both paths, and the
+  loop test became `t != 0`, where `t` is an uninitialised VM scratch slot the
+  first time round. Upstream's reference output for the sample has exactly
+  that test. A call now gives every stack variable whose address it receives
+  an explicit unknown value.
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever
