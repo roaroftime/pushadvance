@@ -93,11 +93,15 @@ a VEX flag-helper call):
 | loop_themida | 15 | 13 | 1 | 0 |
 | loop_ultra_vmp | 111 | 14 | 4 | 0 |
 | loop_vmp | 108 | 14 | 4 | 0 |
-| netsky1_vmp | 222 | 106 | 8 | 0 |
+| netsky1_vmp | 222 | 97 | 8 | 0 |
+| newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
 | newstar_infect_ultra_vmp | 81 | 27 | 7 | 0 |
 | newstar_infect_vmp | 82 | 27 | 7 | 0 |
+| sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
+| simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
 | smt_no_solve_vmp | 133 | 21 | 4 | 0 |
+| uoftctf_2025-highlyoptimized | 166 | 164 | 0 | 0 |
 
 `newstar_backdoor_vmp` is longer than upstream's because it now contains the
 twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
@@ -113,12 +117,18 @@ so on, its five `return` statements are five `return` statements again, and
 the strings it passes around are strings (`LoadLibraryA("Psapi.dll")`,
 `strcpy(&v23, "Unknown")`). It needs 68 minutes and more than 2.7 GB.
 
-The rest of the larger samples need more memory than the 8 GB VM they were run
-in here. With a 7 GB cap, `newstar_backdoor_ultra_vmp` was killed after 11
-minutes while the VM-aware CFG recovery had 3,200 blocks, `smt_no_solve_themida`
-and `hunatcha_themida` were killed in the symbolizer after 73 and 141 minutes,
-and `huffman_themida` was still in the symbolizer when its 3.5 hour limit ran
-out. All of that is upstream's front end, before the decompiler is reached.
+The larger samples used to need more memory than the 8 GB VM they were run in
+here: with a 7 GB cap, `newstar_backdoor_ultra_vmp` was killed after 11 minutes
+while the VM-aware CFG recovery had 3,200 blocks, `smt_no_solve_themida` and
+`hunatcha_themida` were killed in the symbolizer after 73 and 141 minutes, and
+`huffman_themida` was still in the symbolizer when its 3.5 hour limit ran out.
+Most of that memory was one quadratic cache in claripy (see "Memory quadratic
+in the length of the traced path" below). With it fixed,
+`newstar_backdoor_ultra_vmp` runs through in 45 minutes with a peak of 3.7 GB,
+and its output is the same program as the non-ultra build's. The three CTF
+virtual machines in the table are not VMProtect or Themida at all — they are
+hand-written interpreters, and what is decompiled is the bytecode program they
+run.
 
 ## The pieces
 
@@ -269,6 +279,13 @@ visible, and does four things:
   popping 64 bits, so `aiPID[i]` in `netsky1_vmp` read
   `v5 = v13; v6 = 0; … *((int *)&(&v22)[4 * *((long long *)&v5)])` and is now
   `*((int *)&(&v22)[4 * v13])`;
+* "exactly one reader" does not count a read that its own block has already
+  supplied: a load whose every byte was stored earlier in the same block
+  cannot see another block's store. A VM uses the same few scratch slots in
+  every block — `v1 = n - 35; if (v1) …` here, `v1 = c - table[i]; if (v1) …`
+  there — and without this each of those stores has "two readers" and none is
+  forwarded. (`sample_vm_x-mas-ctf` went from 80 lines to 70: `if (g_6027a0 !=
+  35)`, `g_6027a1 = ~(152 + v3)`, and its `strlen` loop is one line.)
 * a copy between two locations that already hold the same value. A VM saves
   the native registers into its context before a call and restores them
   afterwards; in a loop the chain of copies closes,
@@ -720,6 +737,10 @@ source's `InfectExes` falls off its end without a `return`.
   entries each holds 36,000 references instead of nine million
   (`tests/test_claripy_shared_weak_sets.py`, which also checks the replacement
   against plain sets under random operations).
+* **Replacing an expression in a `return` overwrote the other return values**
+  (`ailment/statement.py`). `Return.replace` appended the expression being
+  *searched for* in place of every return value that did not contain it. Found
+  by the forwarding fuzzer, whose functions return two values.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual

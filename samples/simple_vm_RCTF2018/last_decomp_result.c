@@ -1,5 +1,3 @@
-extern char g_400bb0;
-extern char g_400bb3;
 extern unsigned int g_601090;
 extern unsigned long long g_601098;
 extern char g_6010a0;
@@ -24,8 +22,10 @@ int VM_1()
     int tmp_11;  // tmp #11
     unsigned long long v3;  // rax
     unsigned long long v4;  // rdx
+    unsigned long long v6;  // rdx
+    char v7;  // dl
 
-    fopen(&g_400bb3, &g_400bb0);
+    fopen("p.bin", "rb");
     fseek(0xc0000000, 0, 2);
     ftell(0xc0000000);
     g_601090 = 396;
@@ -62,9 +62,11 @@ int VM_1()
         tmp_34 = v4;
         g_c0000223 = v4;
         g_c0000221 = ~(tmp_13 & g_c0000220);
-        g_c0000222 = ~(g_c0000220 & ~(tmp_13 & g_c0000220));
-        g_c0000224 = ~(g_c0000222 & ~(tmp_34 & ~(tmp_13 & g_c0000220)));
-        *((char *)(3221225696 + g_c0000220 + 241)) = g_c0000224;
+        v6 = ~(g_c0000220) | tmp_13;
+        g_c0000222 = v6;
+        v7 = ~((char)v6 & ~(tmp_34 & ~(tmp_13 & g_c0000220)));
+        g_c0000224 = v7;
+        *((char *)(3221225696 + g_c0000220 + 241)) = v7;
         g_c0000220 = g_c0000220 + 1;
         if (!g_c0000225)
             break;
@@ -72,7 +74,7 @@ int VM_1()
     }
     while (true)
     {
-        if (*((char *)(3221225696 + g_c0000226 + 273)) - *((char *)(3221225696 + g_c0000226 + 5)))
+        if (*((char *)(3221225696 + g_c0000226 + 273)) != *((char *)(3221225696 + g_c0000226 + 5)))
         {
             g_6010a4 = 336;
             while (true)

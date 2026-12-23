@@ -1,9 +1,6 @@
 int VM_1()
 {
-    unsigned long v2;  // [bp-0x1490]
     unsigned int *v8;  // [bp-0x1408]
-    unsigned int *v10;  // [bp-0x12b0]
-    unsigned int v11;  // [bp-0x12ac]
     char v12;  // [bp-0x12a8]
     unsigned int v13;  // [bp-0x1288]
     unsigned int *v14;  // [bp-0x1280]
@@ -70,22 +67,17 @@ int VM_1()
             if ((unsigned int)v32)
             {
                 v33 = K32GetModuleBaseNameA(v14, *((long long *)&v21), &v23, 260);
-                v2 = v33;
-                v20 = v2;
+                v20 = v33;
             }
         }
         CloseHandle(v8);
         v34 = strupr(&v23);
         v35 = strcmp(v34, &v24);
-        v2 = v35;
-        if (!(int)v2)
+        if (!(unsigned int)v35)
             break;
-        v11 = v13 + 1;
-        v13 = v11;
+        v13 += 1;
     }
-    v10 = &(&v12)[96 + 4 * v13];
-    v11 = *(v10);
-    v36 = OpenProcess(1, 0, v11);
+    v36 = OpenProcess(1, 0, *((int *)&(&v12)[96 + 4 * v13]));
     v14 = v36;
     if (!v36)
     {
@@ -93,8 +85,7 @@ int VM_1()
         return -1;
     }
     v38 = TerminateProcess(v14, 0);
-    v2 = v38;
-    if (!(int)v2)
+    if (!(unsigned int)v38)
     {
         CloseHandle(v14);
         FreeLibrary(v15);
