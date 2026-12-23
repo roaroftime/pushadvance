@@ -427,8 +427,9 @@ class SimEnginePropagatorAIL(
             else:
                 l.warning("Unsupported ret_expr type %s.", expr_stmt.ret_expr.__class__)
 
-        if self.state._sp_adjusted:
+        if self.state._sp_adjusted and not expr_stmt.tags.get("inlined_string_op", False):
             # stack pointers still exist in the block. so we must emulate the return of the call
+            # (a rep movs / rep stos shown as memcpy / memset never pushed a return address)
             if self.arch.call_pushes_ret:
                 sp_reg = Expr.Register(None, None, self.arch.sp_offset, self.arch.bits)
                 sp_value = self.state.load_register(sp_reg)

@@ -39,6 +39,7 @@ from .ailgraph_walker import AILGraphWalker, RemoveNodeNotice
 from .optimization_passes import get_default_optimization_passes, OptimizationPassStage, RegisterSaveAreaSimplifier
 from .peephole_optimizations import PeepholeOptimizationStmtBase, PeepholeOptimizationExprBase
 from .block_entry_sp import recover_block_entry_sp, entry_sp_init_values
+from .rep_string_loops import convert_rep_loops, absorb_peeled_iterations
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg import CFGModel
     from .decompilation_cache import DecompilationCache
@@ -307,6 +308,12 @@ class Clinic(Analysis):
         # Make call-sites
         self._update_progress(50.0, text="Making callsites")
         _, stackarg_offsets = self._make_callsites(ail_graph, stack_pointer_tracker=spt)
+
+        # rep movs / rep stos are lifted to blocks that loop on themselves; as calls they keep their meaning
+        try:
+            convert_rep_loops(ail_graph, self.project)
+        except Exception:  # pylint:disable=broad-except
+            l.warning("Converting rep-prefixed string loops failed; continuing without it.", exc_info=True)
 
         # Run simplification passes
         self._update_progress(65.0, text="Running simplifications 2")
@@ -763,6 +770,13 @@ class Clinic(Analysis):
 
         if AILSimplifier.remove_redundant_successor_assignments_from_graph(ail_graph):
             self._remove_redundant_jump_blocks(ail_graph)
+
+        # a store that did the first iteration of a rep movs / rep stos goes back into the call (before
+        # variables are recovered: the call's destination becomes the start of the array)
+        try:
+            absorb_peeled_iterations(ail_graph, self.project)
+        except Exception:  # pylint:disable=broad-except
+            l.warning("Absorbing peeled rep iterations failed; continuing without it.", exc_info=True)
 
         # Recover variables on AIL blocks
         self._update_progress(80.0, text="Recovering variables")
