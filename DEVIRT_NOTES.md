@@ -10,7 +10,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | sample | obfuscator / VM | upstream | this fork |
 | --- | --- | --- | --- |
 | just_if_vmp | VMProtect | ~1500-char flag blob | `if ((int)v0 - 5)`  (`v0 != 5`) |
-| just_if_ultra_vmp | VMProtect "ultra" | ~1500-char flag blob | `if (*((int *)&v18) - 5)` |
+| just_if_ultra_vmp | VMProtect "ultra" | 169 lines, ~1500-char flag blob | 12 lines, `if ((int)v0 - 5)` |
 | just_if_themida | Themida Fish | flag blob | `if (v0 == 5)` |
 | just_if_tiger_themida | Themida Tiger | flag blob | `if (v0 != 5)` |
 | just_if_dolphin_themida | Themida Dolphin | flag blob | `if (v0 == 5)` |
@@ -220,6 +220,27 @@ removed.
   and treats a base it cannot place as possibly overlapping (the temporary just
   survives until a later pass that can tell). It also looks inside flag-helper
   calls and `ITE`s when collecting loads.
+* **Every block was assumed to start at `stack_base+0`**
+  (`analyses/decompiler/block_entry_sp.py`, `clinic.py`). Block-level
+  simplification propagates each block on its own from an initial state whose
+  stack pointer is `stack_base+0`, and relies on the stack pointer tracker to
+  correct that for every block but the first. In a VMProtect "ultra" function
+  the tracker gives up at the first VM exit, where the native stack pointer is
+  reloaded from the VM context as `~((~sp | ~sp) + 0x38)`; from then on it
+  knows nothing, and each later block was silently simplified as if it began
+  at the function's entry stack pointer. The blocks then disagreed about where
+  the frame is: `scanf("%d", &x)` got `&x = stack_base-0x18`, the comparison in
+  the next block read `stack_base+0x20`, and VM-private pushes landed on top
+  of real locals, which is where the 150 lines of "VM-exit junk" in
+  `just_if_ultra_vmp` came from. A function-level propagation does carry the
+  stack pointer (and the stack slots it is reloaded from) across blocks, as an
+  unfolded expression over `stack_base`. That expression is now folded by
+  evaluating it for several concrete stack bases (accepted only if the distance
+  to the base is the same for all of them) and handed to the block-level
+  propagation as its initial stack pointer. It applies only to blocks the
+  tracker cannot resolve, and only when all predecessors agree; otherwise
+  nothing changes. `just_if_ultra_vmp` goes from 170 lines to the same 12 as
+  the non-ultra build.
 * **Structuring depended on graph insertion order**
   (`analyses/decompiler/decompiler.py`). networkx iterates nodes and edges in
   insertion order, and the simplification passes replace blocks in whatever
@@ -260,10 +281,10 @@ instead of two. The passes add no measurable time (62 s with, 62 s without, on
 
 ## Known frontier
 
-* Leftover flag-word spills in `just_if_ultra_vmp`
-  (`v10 = -2070 & v2 | 2069 & rflags(…)`, `v28 = v10 >> 21 & 1`): they feed the
-  VM's exit sequence, not the branch, and are provably constant bits of a flags
-  word — a candidate for the evaluator applied to stores, not only jumps.
+* One flag-word spill survives in `just_if_vmp` and `just_if_ultra_vmp`
+  (`*((int *)&v0) = rflags(…)` just before `scanf(…, &v0)`): the VM really
+  does write it into the slot that later holds the local, and the store cannot
+  be proven dead because the address is passed to the call.
 * Opaque predicates: the evaluator already detects conditions that are constant
   along the block; the pass currently leaves them alone.
 * Reads spanning two adjacent stores (`v0 = v5; v1 = 0; v2 = *(long long *)&v0`

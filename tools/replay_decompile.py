@@ -33,11 +33,16 @@ def _project_args_from_script(sample_dir: str):
     calling convention it sets: (binary name, main_opts, calling convention name or None)."""
     with open(os.path.join(sample_dir, "script.py"), "r", encoding="utf-8") as fp:
         text = fp.read()
-    m = re.search(r'angr\.Project\(\s*"\./([^"]+)"(.*)', text)
+    m = re.search(r'angr\.Project\(\s*"\./([^"]+)"', text)
     if m is None:
         raise SystemExit('cannot find angr.Project("./...") in script.py; pass --binary')
+    # the rest of the call, which may span several lines: up to its closing parenthesis
+    depth, end = 1, m.end()
+    while end < len(text) and depth:
+        depth += {"(": 1, ")": -1}.get(text[end], 0)
+        end += 1
     main_opts = {}
-    mo = re.search(r"main_opts\s*=\s*(\{[^}]*\})", m.group(2))
+    mo = re.search(r"main_opts\s*=\s*(\{[^}]*\})", text[m.end():end])
     if mo is not None:
         try:
             main_opts = ast.literal_eval(mo.group(1))

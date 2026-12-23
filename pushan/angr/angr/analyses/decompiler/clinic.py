@@ -38,6 +38,7 @@ from ..reaching_definitions import ReachingDefinitionsAnalysis
 from .ailgraph_walker import AILGraphWalker, RemoveNodeNotice
 from .optimization_passes import get_default_optimization_passes, OptimizationPassStage, RegisterSaveAreaSimplifier
 from .peephole_optimizations import PeepholeOptimizationStmtBase, PeepholeOptimizationExprBase
+from .block_entry_sp import recover_block_entry_sp, entry_sp_init_values
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg import CFGModel
     from .decompilation_cache import DecompilationCache
@@ -111,6 +112,9 @@ class Clinic(Analysis):
         self.calls_as_rets = calls_as_rets
         self.allow_global_dead_ass_elim=allow_global_dead_ass_elim
         self.ail_propagator_init_values=ail_propagator_init_values
+        # (block addr, block idx) -> stack pointer offset at block entry, for blocks whose entry stack pointer the
+        # stack pointer tracker could not determine. see block_entry_sp.py
+        self._block_entry_sp: Dict[Tuple[int, Optional[int]], int] = {}
 
         self.graph = None
         self.cc_graph: Optional[networkx.DiGraph] = None
@@ -257,6 +261,10 @@ class Clinic(Analysis):
             fold_callexprs_into_conditions=self._fold_callexprs_into_conditions,
             max_iterations=1,
         )
+
+        # block-level simplification starts every block at stack_base+0 unless the stack pointer tracker knows
+        # better. where the tracker is blind, derive the entry stack pointer from a function-level propagation.
+        self._recover_block_entry_sp(ail_graph, spt)
 
         # cached block-level reaching definition analysis results and propagator results
         block_simplification_cache: Optional[Dict[ailment.Block, NamedTuple]] = {}
@@ -2378,6 +2386,23 @@ class Clinic(Analysis):
         graph = self._function_graph_to_ail_graph(self._func_graph)
         return graph
 
+    def _recover_block_entry_sp(self, ail_graph, stack_pointer_tracker) -> None:
+        """
+        Fill self._block_entry_sp for the blocks whose entry stack pointer the stack pointer tracker does not know.
+        """
+        try:
+            self._block_entry_sp = recover_block_entry_sp(
+                self.project,
+                self.function,
+                ail_graph,
+                spt=stack_pointer_tracker,
+                ail_propagator_init_values=self.ail_propagator_init_values,
+            )
+        except Exception:  # pylint:disable=broad-except
+            l.warning("Could not recover block entry stack pointers; blocks the stack pointer tracker cannot "
+                      "resolve are assumed to start at stack_base+0.", exc_info=True)
+            self._block_entry_sp = {}
+
     @timethis
     def _simplify_blocks(
         self,
@@ -2437,6 +2462,11 @@ class Clinic(Analysis):
                 cached_rd = cache_item.rd
                 cached_prop = cache_item.prop
 
+        init_values = self.ail_propagator_init_values
+        entry_sp = self._block_entry_sp.get((ail_block.addr, ail_block.idx))
+        if entry_sp is not None:
+            init_values = entry_sp_init_values(self.project.arch, ail_block, entry_sp, init_values)
+
         simp = self.project.analyses.AILBlockSimplifier(
             ail_block,
             self.function.addr,
@@ -2445,7 +2475,7 @@ class Clinic(Analysis):
             peephole_optimizations=self.peephole_optimizations,
             cached_reaching_definitions=cached_rd,
             cached_propagator=cached_prop,
-            ail_propagator_init_values=self.ail_propagator_init_values
+            ail_propagator_init_values=init_values
         )
         # update the cache
         if cache is not None:
