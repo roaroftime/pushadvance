@@ -7,7 +7,7 @@ from ailment import Stmt, Expr
 
 from angr.procedures.stubs.format_parser import FormatParser, FormatSpecifier
 from angr.errors import SimMemoryMissingError
-from angr.sim_type import SimTypeBottom, SimTypePointer, SimTypeChar, SimTypeInt
+from angr.sim_type import SimTypeBottom, SimTypePointer, SimTypeChar, SimTypeInt, SimTypeLongLong
 from angr.calling_conventions import SimRegArg, SimStackArg, SimCC, SimStructArg
 from angr.knowledge_plugins.key_definitions.constants import OP_BEFORE
 from angr.analyses import Analysis, register_analysis
@@ -103,8 +103,7 @@ class CallSiteMaker(Analysis):
                     if variadic_args:
                         callsite_ty = copy.copy(prototype)
                         callsite_ty.args = list(callsite_ty.args)
-                        for _ in range(variadic_args):
-                            callsite_ty.args.append(SimTypeInt().with_arch(self.project.arch))
+                        callsite_ty.args.extend(self._variadic_argument_types(func, variadic_args))
                         arg_locs = cc.arg_locs(callsite_ty)
 
         if arg_locs is not None:
@@ -345,14 +344,52 @@ class CallSiteMaker(Analysis):
             return prototype
         return libc_proto
 
+    def _variadic_argument_types(self, func: Optional["Function"], specifiers) -> list:
+        """
+        The types of the arguments that a format string asks for.
+
+        Every one of them used to be an ``int``.  The argument expression is cut to the width of its type, so
+        ``scanf("%llu", &n)`` came out as ``scanf("%llu", (unsigned int)&n)`` -- the pointer truncated -- and a
+        ``%s`` or ``%lld`` argument of printf lost its upper half the same way.  A scanf argument is always a
+        pointer; for printf, ``%s``, ``%p`` and ``%n`` are pointers and the ``ll``/``j``/``z``/``t``/``I64``
+        modifiers make an integer 64 bits wide.  (``l`` is left alone: a ``long`` is 32 bits on Windows.)
+        Floating-point conversions keep the old treatment.
+        """
+        arch = self.project.arch
+        scanning = func is not None and "scanf" in func.name
+        void_ptr = SimTypePointer(SimTypeBottom(label="void")).with_arch(arch)
+        char_ptr = SimTypePointer(SimTypeChar().with_arch(arch)).with_arch(arch)
+        types = []
+        for spec in specifiers:
+            text = bytes(getattr(spec, "string", b"") or b"")
+            conversion = text[-1:].lower()
+            wide = any(mod in text[:-1] for mod in (b"ll", b"j", b"z", b"t", b"I64"))
+            signed = bool(getattr(spec, "signed", True))
+            if conversion == b"s":
+                types.append(char_ptr)
+            elif scanning:
+                if conversion in b"diuxo" and wide:
+                    types.append(SimTypePointer(SimTypeLongLong(signed=signed).with_arch(arch)).with_arch(arch))
+                elif conversion in b"diuxo":
+                    types.append(SimTypePointer(SimTypeInt(signed=signed).with_arch(arch)).with_arch(arch))
+                else:
+                    types.append(void_ptr)
+            elif conversion in (b"p", b"n"):
+                types.append(void_ptr)
+            elif conversion in b"diuxo" and wide and arch.bits == 64:
+                types.append(SimTypeLongLong(signed=signed).with_arch(arch))
+            else:
+                types.append(SimTypeInt().with_arch(arch))
+        return types
+
     def _determine_variadic_arguments(self, func: Optional["Function"], cc: SimCC, call_stmt,
-                                      prototype=None) -> Optional[int]:
+                                      prototype=None) -> Optional[list]:
         if func is not None and ("printf" in func.name or "scanf" in func.name):
             return self._determine_variadic_arguments_for_format_strings(func, cc, call_stmt, prototype)
         return None
 
     def _determine_variadic_arguments_for_format_strings(self, func, cc: SimCC, call_stmt,
-                                                         prototype=None) -> Optional[int]:
+                                                         prototype=None) -> Optional[list]:
         proto = prototype if prototype is not None else func.prototype
         if proto is None:
             # TODO: Support cases where prototypes are not available
@@ -411,7 +448,7 @@ class CallSiteMaker(Analysis):
         specifiers = [component for component in components if isinstance(component, FormatSpecifier)]
         if not specifiers:
             return None
-        return len(specifiers)
+        return specifiers
 
     def _atom_idx(self) -> Optional[int]:
         return self._ail_manager.next_atom() if self._ail_manager is not None else None
