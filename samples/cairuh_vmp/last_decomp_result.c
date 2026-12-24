@@ -3,27 +3,19 @@ extern char g_4f32a8;  // "r"
 extern char g_4f32b0;  // "f"
 extern char g_4f32b8;  // "t"
 extern char g_4f392c;
-extern char g_5001ae;
 extern char g_52a171;
-extern char g_539cb9;
-extern char g_54645f;
-extern char g_547bec;
 extern char g_567bf5;
-extern char g_5757ef;
-extern char g_575881;
 
 void VM_1()
 {
     int <0x4e6f6e653531383136323130[is_2]|Stack bp0, 1 B>;  // [bp+0x0]
-    int tmp_247;  // tmp #247
-    int tmp_823;  // tmp #823
     int tmp_538;  // tmp #538
     int tmp_14;  // tmp #14
-    int tmp_309;  // tmp #309
-    int tmp_1061;  // tmp #1061
+    int tmp_1083;  // tmp #1083
+    int tmp_247;  // tmp #247
     unsigned int v0;  // [bp-0x1a8]
     int tmp_805;  // tmp #805
-    int tmp_749;  // tmp #749
+    int tmp_888;  // tmp #888
     unsigned int v1;  // [bp-0x1a4]
     unsigned int v2;  // [bp-0x1a0]
     char *v3;  // [bp-0x198], Other Possible Types: unsigned int
@@ -92,11 +84,7 @@ void VM_1()
         if (!v38)
         {
             RegCloseKey(*((int *)&v13));
-            v11 = 11 CONCAT 106 | ~(v17);
-            *((unsigned short *)&v38) = (char)v11;
-            tmp_247 = (~((char)v38 | (char)v11) ? &g_575881 : &g_5757ef) - 4;
-            tmp_823 = (__ROR__(*((int *)tmp_247) ^ (~((char)v38 | (char)v11) ? 4741249 : 4741103) ^ 519463149, 1) ^ 397770388) + 395587441;
-            if ((tmp_823 * 0x1000000 | tmp_823 * 0x100 & 0xff0000 | tmp_823 >> 8 & 0xff00 | tmp_823 >> 24 & 255) == 57139)
+            if (~(11 CONCAT 106 | ~(v17)))
             {
                 v39 = strlen(&v17);
                 *((char *)&v10) = 126 CONCAT 74 | ~(*((char *)(&v16 + v39)));
@@ -116,16 +104,15 @@ void VM_1()
                 v44 = v3 >> 18 & 1;
                 v45 = strlen(&v17);
                 tmp_14 = v45;
+                tmp_1083 = *((char *)(&v16 + v45));
                 v8 = ~(*((char *)(&v16 + v45)));
                 v9 = (char)v8;
                 tmp_247 = [D] x86g_calculate_eflags_all(0x1<32>, Conv(8->32, Load(addr=stack_base-388, size=1, endness=Iend_LE)), 0x5c<32>, 0x0<32>) | 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
                 v8 = (char)v9;
                 *((unsigned short *)&v45) = (char)v8;
-                tmp_309 = ~((char)v45 | (char)v9);
-                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, t309, 0x0<32>, 0x0<32>) | 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000) | 2069 & tmp_247;
+                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, Conv(8->32, (BitwiseNeg (al<1> | Load(addr=stack_base-386, size=1, endness=Iend_LE)))), 0x0<32>, 0x0<32>) | 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000) | 2069 & tmp_247;
                 v3 = tmp_14;
-                tmp_1061 = ((char)tmp_309 ? 17187851 : 17064625);
-                if ((((tmp_1061 * 0x1000000 | tmp_1061 * 0x100 & 0xff0000 | tmp_1061 >> 8 & 0xff00 | 1) - 1) * 0x100 & 0xff0000 | (tmp_1061 * 0x1000000 | tmp_1061 * 0x100 & 0xff0000 | tmp_1061 >> 8 & 0xff00 | 1) - 1 >> 8 & 0xff00 | (tmp_1061 * 0x1000000 | tmp_1061 * 0x100 & 0xff0000 | tmp_1061 >> 8 & 0xff00 | 1) - 1 >> 24 & 255) != 287409)
+                if (tmp_1083)
                 {
                     v2 = v4;
                     v46 = (v2 >> 10 == 1 ? -1 : 1);
@@ -186,10 +173,10 @@ LABEL_353235303537353534373839303630:
                     {
                         v8 = ~(v1) + 1;
                         v6 = v8;
-                        tmp_749 = v8;
+                        tmp_888 = v8;
                         v8 = ~(v6 & v8);
                         v1 = v8;
-                        if (~(v6 & tmp_749))
+                        if (~(v6 & tmp_888))
                         {
                             if (v1 != 1)
                             {

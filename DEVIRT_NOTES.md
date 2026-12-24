@@ -85,7 +85,7 @@ a VEX flag-helper call):
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
 | blaster_vmp | 223 | 82 | 19 | 0 |
-| cairuh_vmp | 421 | 218 | 28 | 5 |
+| cairuh_vmp | 421 | 205 | 28 | 5 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
 | just_if_themida | 19 | 11 | 1 | 0 |
@@ -113,7 +113,9 @@ that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
 the frontier list). `cairuh_vmp` needs 4 GB and an hour; its five are the
 flags the VM saves and restores around the native calls it leaves the VM
 for (`rand`, `strcat`), stored into the context it rebuilds on the way back
-in, and that context is not recognised as dead yet.
+in, and that context is not recognised as dead yet. Two of its three byte
+comparisons are recovered; the third only becomes decidable after the last
+round of block simplification has run (see the frontier list).
 
 `netsky1_vmp` (a process killer: enumerate processes, compare the module name,
 terminate) is the first of the larger samples; all eight of its branch
@@ -170,7 +172,12 @@ the mask-select, the table lookup and the address decryption are followed
 without any pattern for them. Flag helper calls introduce the atoms; a helper
 whose operands are themselves known up to a few atoms (flags of flags) is
 simply evaluated. Memory is modelled per byte at constant stack offsets, so
-partially overlapping stores and reads at odd offsets work.
+partially overlapping stores and reads at odd offsets work. An access through
+a pointer whose value the block has fixed to a stack address is an access to
+that slot (a VM duplicates the top of its stack by pushing the slot's address
+and loading through it), and a read of part of a register the block assigned
+as a whole (`al` after `ax = …`) sees the assigned bytes where registers are
+laid out little-endian.
 
 Truth tables are canonical, so the NOR/XOR plumbing cancels by itself: the
 overflow flag is represented as `NEG ^ SLT`, hence `SF ^ OF` *is* the atom
@@ -180,7 +187,16 @@ occur (`a == b` excludes `a < b`, and so on; the feasible set is checked
 exhaustively in the tests).
 
 `VMConditionEvaluation` runs the evaluator on a block ending in a conditional
-jump and replaces the condition when the result is smaller. Once the condition
+jump and replaces the condition when the result is smaller. A condition can
+be short only because it names temporaries: `0x547bec == 0x539cb9 + t832` is
+nine nodes as written and stands for the decryption of a handler address that
+was picked by `c ? 0x575881 : 0x5757ef`. When the old condition (through the
+temporaries and registers of the block) selects between two constants like
+that, it is measured by what it computes instead, and a recovered condition
+of up to 48 nodes that is at least four times smaller replaces it. The bounds
+matter: without them a three-node jump in `blaster_vmp` was replaced, rounds
+too early, by sixty-seven nodes of half-evaluated VM arithmetic, and the
+five-node comparison a later round finds was lost. Once the condition
 no longer reads the VM scratch slots, the decompiler's own dead-store
 elimination removes the sixty statements.
 
@@ -199,7 +215,7 @@ home before branching. At most four snapshots are taken per condition.
 
 Soundness rules of the evaluator:
 
-* A store through a pointer that is not a constant stack offset, a guarded
+* A store through a pointer that is not known to be one stack slot, a guarded
   store, or a store with unexpected endianness discards everything known about
   memory. A call, a dirty statement, or an expression containing a call
   discards the whole state.
@@ -219,7 +235,8 @@ Two checks back this up (`tests/test_block_eval.py`): `concrete_flags` is
 compared with angr's own implementation of the VEX helpers for every modelled
 `cc_op` of both guests, and a differential fuzzer builds random blocks
 (overlapping slots, copies, flag helpers, calls, pointer stores that really
-alias the slots or the globals, guarded stores), runs them in a small concrete
+alias the slots or the globals, reads and writes through pointers to slots,
+parts of registers, guarded stores), runs them in a small concrete
 interpreter from random states, and requires every recovered condition — with
 and without snapshot statements inserted — to agree with the original. The last long run was 60,000 programs / 578,000 comparisons without a
 mismatch (an earlier one caught a real bug in the snapshot code);
@@ -859,6 +876,15 @@ without, on `loop_ultra_vmp`).
 * The structurer's sensitivity to successor order is worked around by fixing
   the order, not fixed: one orientation of a plain diamond still yields a
   `goto`.
+* `cairuh_vmp`: `if (kaza[strlen(kaza)-1] == '/')` is still printed as a
+  comparison of a selected handler address with a constant. Its operands are
+  overwritten before the jump, the condition with saved operands is 33 nodes
+  at the last point the pass sees it, and the short form (`(c ? K1 : K2) !=
+  K`) only appears after the final function-level simplification, when no
+  block pass runs any more. The recovered byte comparisons of this sample
+  also test against zero where the source compares with `'/'` and `'\\'`:
+  the unrecovered form (`~(a | a) ? K1 : K2`) says the same, so the constant
+  is lost before decompilation starts; where has not been traced.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
 * The larger samples (`huffman`, `curl`, the Themida builds of the

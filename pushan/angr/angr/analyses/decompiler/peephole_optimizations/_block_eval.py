@@ -489,11 +489,16 @@ class BlockEvaluator:
                     the value stored at a *read-only* address, or None.
     :param is_static_addr: ``is_static_addr(addr) -> bool`` telling whether a
                     constant is an address inside the binary's static image.
+    :param little_endian_registers: The low bytes of a register live at the
+                    register's own offset (``al`` is byte 0 of ``eax``, ``ah``
+                    byte 1).  Lets a read of part of a register that the block
+                    assigned as a whole see the assigned value.
     """
 
     def __init__(self, block, use_idx: int, read_ro: Optional[Callable[[int, int, str], Optional[int]]] = None,
-                 is_static_addr: Optional[Callable[[int], bool]] = None):
+                 is_static_addr: Optional[Callable[[int], bool]] = None, little_endian_registers: bool = False):
         self._stmts = block.statements
+        self._le_regs = little_endian_registers
         self._use = max(0, min(use_idx, len(self._stmts)))
         self._start = max(0, self._use - MAX_STMTS)
         self._read_ro = read_ro
@@ -595,7 +600,7 @@ class BlockEvaluator:
                 else:
                     self._clobber_mem(i)
                 return
-            rng = _stack_range(stmt.addr, stmt.size)
+            rng = self._stack_range_of(stmt.addr, stmt.size)
             if rng is None:
                 self._clobber_mem(i)
                 return
@@ -728,6 +733,10 @@ class BlockEvaluator:
             if v is not None:
                 self.used_block_defs = True
                 return v
+            if self._le_regs:
+                part = self._part_of_assigned_register(expr, lo, hi)
+                if part is not None:
+                    return part
             for idx, wlo, whi in reversed(self._reg_log):
                 if idx < self._reg_epoch:
                     break
@@ -864,7 +873,7 @@ class BlockEvaluator:
         nbits = expr.size * 8
         if expr.guard is not None or expr.alt is not None:
             return _unknown(nbits), None
-        rng = _stack_range(expr.addr, expr.size)
+        rng = self._stack_range_of(expr.addr, expr.size)
         if rng is not None:
             if expr.endness != "Iend_LE":
                 return _unknown(nbits), None
@@ -885,7 +894,10 @@ class BlockEvaluator:
                         aligned = False
             sym = None
             if keys == {None}:
-                node = Load(expr.idx, expr.addr, expr.size, expr.endness, **expr.tags)
+                addr = expr.addr
+                if _stack_range(addr, expr.size) is None:  # reached through a pointer: name the slot itself
+                    addr = StackBaseOffset(None, addr.bits, lo, **getattr(addr, "tags", {}))
+                node = Load(expr.idx, addr, expr.size, expr.endness, **expr.tags)
                 sym = self._leaf(node, ("mem", lo, lo + expr.size, self._mem_epoch), expr)
             else:
                 self.used_block_defs = True
@@ -922,6 +934,40 @@ class BlockEvaluator:
             if sym is not None:
                 self._leaf_info[id(node)] = (node, leaf, self._cur, expr)
         return bits, sym
+
+    def _stack_range_of(self, addr, size) -> Optional[Tuple[int, int]]:
+        """
+        The stack bytes an access through ``addr`` touches: ``addr`` is a stack address as written, or an
+        expression whose value the block has fixed to one (a VM pushes the address of a slot of its own
+        stack and loads through it to duplicate the slot).
+        """
+        rng = _stack_range(addr, size)
+        if rng is not None or isinstance(addr, (Const, StackBaseOffset)):
+            return rng
+        _, sym = self.ev(addr)
+        if sym is None:
+            return None
+        rng = _stack_range(sym.expr, size)
+        if rng is not None:
+            self.used_block_defs = True
+        return rng
+
+    def _part_of_assigned_register(self, expr, lo: int, hi: int) -> Optional[tuple]:
+        """
+        The value of a register read that lies inside a wider register the block assigned (``al`` after
+        ``ax = ...``), or None.  An assignment removes every older entry it overlaps, so an entry that
+        contains the read is the only thing the read can see.
+        """
+        for (wlo, whi), (bits, sym) in self._regs.items():
+            if wlo <= lo and hi <= whi:
+                break
+        else:
+            return None
+        if len(bits) != (whi - wlo) * 8 or expr.bits != (hi - lo) * 8:
+            return None
+        first = (lo - wlo) * 8
+        self.used_block_defs = True
+        return bits[first:first + expr.bits], (self._s_trunc(sym, expr.bits, expr) if first == 0 else None)
 
     def _leaf(self, node: Expression, key: tuple, orig: Expression) -> Sym:
         """A symbolic value that is one read of a register, temporary or stack slot."""

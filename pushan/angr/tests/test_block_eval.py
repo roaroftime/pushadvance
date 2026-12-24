@@ -81,11 +81,11 @@ def cjump(cond):
     return ConditionalJump(None, cond, c(0x2000), c(0x3000), **TAGS)
 
 
-def recover(stmts, cond, read_ro=None, is_static_addr=None):
+def recover(stmts, cond, read_ro=None, is_static_addr=None, le=False):
     """Run the evaluator on ``stmts`` followed by a jump on ``cond``; return
     the recovered condition expression (or None)."""
     blk = Block(0x1000, 0, statements=list(stmts) + [cjump(cond)])
-    ev = BlockEvaluator(blk, len(stmts), read_ro=read_ro, is_static_addr=is_static_addr)
+    ev = BlockEvaluator(blk, len(stmts), read_ro=read_ro, is_static_addr=is_static_addr, little_endian_registers=le)
     bit = ev.evaluate_bool(cond)
     return ev.to_expr(bit, TAGS)
 
@@ -573,6 +573,104 @@ def test_block_pass_inserts_snapshot():
     assert snap_pass.optimize(Block(0x1000, 0, statements=stmts)) is None               # no jump at the end
 
 
+def test_part_of_a_register_assigned_in_the_block():
+    # ax = zext(byte); a later read of al is that byte (x86: al is byte 0 of ax, ah byte 1)
+    x = slot(-8, 1)
+    stmts = [Assignment(None, reg(16, 16), conv(x, 16))]
+    cond = binop("CmpEQ", reg(16, 8), c(0, 8), bits=1)
+    out = recover(stmts, cond, le=True)
+    assert out is not None and out.op == "CmpEQ" and "stack_base-8" in str(out) and "reg" not in str(out).lower()
+    # the high byte of the zero extension is zero, whatever the byte was
+    out = recover(stmts, binop("CmpEQ", reg(17, 8), c(0, 8), bits=1), le=True)
+    assert isinstance(out, Const) and out.value == 1
+    # bytes of a constant
+    stmts = [Assignment(None, reg(16, 32), c(0x11223344, 32))]
+    for off, bits, want in ((16, 8, 0x44), (17, 8, 0x33), (18, 16, 0x1122), (16, 16, 0x3344), (19, 8, 0x11)):
+        blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
+        ev = BlockEvaluator(blk, 1, little_endian_registers=True)
+        assert be._const_of(ev.evaluate(reg(off, bits))) == want, (off, bits)
+        ev = BlockEvaluator(blk, 1)   # byte order of the registers not known: nothing is assumed
+        assert be._const_of(ev.evaluate(reg(off, bits))) is None
+    # once part of the register has been written again, the old whole value says nothing about the rest
+    stmts = [Assignment(None, reg(16, 32), c(0x11223344, 32)), Assignment(None, reg(16, 8), slot(-8, 1))]
+    blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
+    ev = BlockEvaluator(blk, 2, little_endian_registers=True)
+    assert be._const_of(ev.evaluate(reg(17, 8))) is None
+    assert be._const_of(ev.evaluate(reg(16, 32))) is None
+    # a read that sticks out of the assigned register is not answered from it
+    stmts = [Assignment(None, reg(16, 16), c(0x3344, 16))]
+    blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
+    ev = BlockEvaluator(blk, 1, little_endian_registers=True)
+    assert be._const_of(ev.evaluate(reg(17, 16))) is None and be._const_of(ev.evaluate(reg(16, 32))) is None
+
+
+def test_access_through_a_pointer_to_a_stack_slot():
+    # a VM duplicates the top of its stack by pushing the slot's address and loading through it
+    a, b = slot(-8, 4), slot(-16, 4)
+    stmts = [store(-100, binop("Sub", a, b)),
+             store(-108, StackBaseOffset(None, 64, -100)),                       # push &slot
+             store(-108, conv(Load(None, slot(-108), 4, "Iend_LE"), 64))]        # load through it
+    cond = binop("CmpEQ", slot(-108, 4), c(0, 32), bits=1)
+    out = recover(stmts, cond)
+    assert out is not None and out.op == "CmpEQ" and "stack_base-8" in str(out) and "stack_base-16" in str(out), out
+    # ... and a store through such a pointer is a store to that slot, not to unknown memory
+    stmts = [store(-100, binop("Sub", a, b)),
+             Assignment(None, tmp(3), StackBaseOffset(None, 64, -200)),
+             Store(None, tmp(3), c(7, 32), 4, "Iend_LE")]
+    out = recover(stmts, binop("CmpEQ", slot(-100, 4), c(0, 32), bits=1))
+    assert out is not None and out.op == "CmpEQ" and "stack_base-8" in str(out)       # -100 survived
+    blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
+    ev = BlockEvaluator(blk, 3)
+    assert be._const_of(ev.evaluate(slot(-200, 4))) == 7                               # -200 was written
+    # the pointer written over one of the compared values: the comparison is not what the slot holds any more
+    stmts = [store(-100, binop("Sub", a, b)),
+             Assignment(None, tmp(3), StackBaseOffset(None, 64, -100)),
+             Store(None, tmp(3), c(7, 32), 4, "Iend_LE")]
+    out = recover(stmts, binop("CmpEQ", slot(-100, 4), c(0, 32), bits=1))
+    assert isinstance(out, Const) and out.value == 0
+    # a slot nothing stored, read through a pointer, is the same leaf as when read directly
+    stmts = [Assignment(None, tmp(3), StackBaseOffset(None, 64, -8))]
+    out = recover(stmts, binop("CmpEQ", Load(None, tmp(3), 4, "Iend_LE"), slot(-16, 4), bits=1))
+    assert out is not None and out.op == "CmpEQ" and "t3" not in str(out) and "stack_base-8" in str(out)
+    # an address that is not known to be one slot still clobbers
+    stmts = [store(-100, binop("Sub", a, b)), Store(None, reg(16), c(7, 32), 4, "Iend_LE")]
+    out = recover(stmts, binop("CmpEQ", slot(-100, 4), c(0, 32), bits=1))
+    assert out is None or "stack_base-8" not in str(out)
+
+
+def test_byte_compare_selecting_a_handler():
+    # cairuh_vmp: an 8-bit NOR whose operands go through ax/al, selecting one of two handler table entries
+    # whose (read-only) contents are decrypted and compared with the address of the handler taken.
+    k = slot(-296, 1)
+    stmts = [store(-384, conv(k, 16)),
+             Assignment(None, reg(16, 16), conv(slot(-384, 1), 16)),
+             Assignment(None, tmp(235, 32), conv(bnot(binop("Or", reg(16, 8), slot(-384, 1))), 32))]
+    A, B = 0x575881, 0x5757EF
+    taken = binop("CmpNE", conv(tmp(235, 32), 8), c(0, 8), bits=1)
+    stmts.append(Assignment(None, tmp(459, 32), ITE(None, taken, c(B, 32), c(A, 32), **TAGS)))
+    table = {A - 4: 0x0BADF00D, B - 4: 0x12345678}
+
+    def read_ro(addr, size, endness):
+        return table.get(addr) if size == 4 else None
+
+    loaded = Load(None, binop("Sub", tmp(459, 32), c(4, 32)), 4, "Iend_LE")
+    decrypted = binop("Add", binop("Ror", binop("Xor", loaded, c(0x1EF660ED, 32)), c(1, 8)), c(0x17942F71, 32))
+    v = table[A - 4] ^ 0x1EF660ED
+    want = (((v >> 1) | (v << 31)) + 0x17942F71) & 0xFFFFFFFF
+    cond = binop("CmpEQ", decrypted, c(want, 32), bits=1)
+    out = recover(stmts, cond, read_ro=read_ro, le=True)
+    assert out is not None, "condition not recovered"
+    s = str(out)
+    assert "stack_base-296" in s and "0x575881" not in s and "ROR" not in s and "Load(addr=(t" not in s, s
+    m = Machine(7)
+    for byte in (0, 1, 0x95, 0xFF):
+        m.havoc()
+        m.write((STACK_BASE - 296) & ((1 << 64) - 1), 1, byte)
+        assert bool(m.ev(out)) == (byte != 0xFF), (byte, s)      # ~(k | k) != 0  <=>  k != 0xff
+    # without knowing how the registers are laid out, al is not connected to ax
+    assert recover(stmts, cond, read_ro=read_ro) is None
+
+
 def test_plain_comparisons_become_atoms():
     a, b = slot(-8, 4), slot(-16, 4)
     stmts = [Assignment(None, tmp(1, 1), binop("CmpLT", a, b, True, bits=1)),
@@ -623,7 +721,14 @@ class _FuzzPass(VMConditionEvaluation):
         return _fuzz_is_static(addr)
 
 
-FUZZ_PASS = _FuzzPass(object(), None)
+class _LittleEndianProject:
+    """All the passes ask of a project here: how the registers are laid out (the Machine's are little-endian)."""
+
+    class arch:  # pylint:disable=invalid-name
+        register_endness = "Iend_LE"
+
+
+FUZZ_PASS = _FuzzPass(_LittleEndianProject(), None)
 
 
 class _FuzzSnapshotPass(VMConditionSnapshot):
@@ -786,14 +891,20 @@ class Gen:
 
     SLOTS = [(-8, 4), (-16, 4), (-24, 8), (-32, 8), (-40, 8), (-44, 4), (-46, 8), (-56, 8), (-60, 4), (-72, 8),
              (-70, 8), (-80, 8), (-88, 8), (-90, 4), (-96, 8)]
-    REGS = [(16, 64), (24, 64), (24, 32), (32, 64), (40, 64)]
+    REGS = [(16, 64), (24, 64), (24, 32), (28, 32), (32, 64), (40, 64)]
 
     def __init__(self, rnd):
         self.rnd = rnd
         self.tmps = []
         self.flag_slots = []
+        self.ptrs = []      # (tmp index, (offset, size)): temporaries that hold the address of a stack slot
 
     def leaf(self, bits):
+        if self.ptrs and self.rnd.random() < 0.08:
+            idx, (off, size) = self.rnd.choice(self.ptrs)
+            if size * 8 >= bits:
+                e = Load(None, tmp(idx), size, "Iend_LE")       # the slot, read through the pointer
+                return e if e.bits == bits else conv(e, bits)
         r = self.rnd.random()
         if r < 0.25:
             return c(self.rnd.choice([0, 1, 5, 6, 0x40, 0x80, 0x800, 0x815, ~0x815, -1, self.rnd.getrandbits(64)]), bits)
@@ -850,6 +961,15 @@ class Gen:
         return rflags(op, d1, d2, nd)
 
     def stmt(self):
+        q = self.rnd.random()
+        if q < 0.05:
+            idx = 8 + self.rnd.randrange(2)
+            target = self.rnd.choice(self.SLOTS)
+            self.ptrs = [x for x in self.ptrs if x[0] != idx] + [(idx, target)]
+            return Assignment(None, tmp(idx), StackBaseOffset(None, 64, target[0]))
+        if q < 0.09 and self.ptrs:
+            idx, (off, size) = self.rnd.choice(self.ptrs)
+            return Store(None, tmp(idx), self.expr(size * 8, 1), size, "Iend_LE")   # the slot, written through it
         r = self.rnd.random()
         if r < 0.55:
             off, size = self.rnd.choice(self.SLOTS)
@@ -941,7 +1061,7 @@ def _run(seed, regs, mem, stmts, cond):
     return m.ev(cond)
 
 
-FUZZ_SNAP = _FuzzSnapshotPass(object(), None)
+FUZZ_SNAP = _FuzzSnapshotPass(_LittleEndianProject(), None)
 
 
 def _run_fuzz(seed, programs, states):
