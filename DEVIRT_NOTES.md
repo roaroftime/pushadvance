@@ -857,9 +857,17 @@ without, on `loop_ultra_vmp`).
   `goto`.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
-* The larger samples (`huffman`, `curl`, the Themida builds of the malware
-  samples, …) have not been regenerated on this fork yet; the front end runs
-  out of memory or time on them in an 8 GB VM (see "Numbers").
+* The larger samples (`huffman`, `cairuh`, `curl`, the Themida builds of the
+  malware samples, …) have not been regenerated on this fork yet. With the two
+  memory fixes the small Themida samples fit in 3 GB, but the larger ones
+  still do not fit in 3–4 GB: what remains is the front end's working data.
+  Every traced block is a CFG node with its own lifted VEX block — the same
+  native handler is lifted once per virtual instruction that runs it —
+  and a Themida handler is several hundred statements: `hunatcha_themida` had
+  20,000 nodes and four million `Put` statements alive a third of the way in.
+  The copies cannot simply be shared, because later passes rewrite statements
+  in place. `hunatcha_ultra_vmp` needs time instead: three hours were not
+  enough for its symbolizer.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
   removed when they close a cycle.
