@@ -826,11 +826,24 @@ label goes when nothing jumps to it any more.
   The output of `loop_vmp`, `loop_themida` and `just_if_vmp` is unchanged, and
   they need a little less of everything (`loop_themida` 928 s and 1.87 GB
   instead of 1,015 s and 1.99 GB).
+* **Constant propagation asked z3 the same question again at every read**
+  (`analyses/symbolizer/symbolizer.py`). For every value that depends on the
+  stack pointer the last symbolizer run asks whether it simplifies to a
+  constant, and it asks again each time the value is read — out of a
+  temporary, a register, the stack. The answer depends on the expression
+  alone, and each question is a round trip through z3: a stack sample of
+  `hunatcha_themida` in that run had 79% of the time inside `Z3_simplify`.
+  The answer is remembered per expression now (`loop_vmp`: 110,797 questions,
+  105,117 of them answered from memory; `loop_themida` 35,586 of 42,158).
+  `PUSHAN_SYMBOLIZER_CHECK_SIMPLIFY=1` asks z3 anyway and reports any answer
+  that differs from the remembered one; there was none in either run.
 * **A walk over the whole fast CFG for every traced block**
   (`analyses/cfg/cfg_vm_deobfuscation.py`). Where a script passes a `CFGFast`
   result, the VM-aware exploration looked up each block's size by walking all
   of its nodes — 120,000 for a Themida dump — once per block it ran. It is a
-  table now.
+  table now. Every block was also lifted and disassembled a second time to
+  look for instructions the script wants patched out, which 52 of the 54
+  scripts do not ask for; that is skipped when the list is empty.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual

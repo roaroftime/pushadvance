@@ -45,6 +45,8 @@ _KEEP_WHOLE_STATES = bool(os.environ.get("PUSHAN_SYMBOLIZER_KEEP_STATES"))
 # Diagnostic switch: keep the storage plugins next to the page digests, decide every comparison the original
 # way, and report each one where the digests would have decided differently.
 _CHECK_SNAPSHOTS = bool(os.environ.get("PUSHAN_SYMBOLIZER_CHECK_SNAPSHOTS"))
+# Diagnostic switch: check every remembered simplification against a fresh one (_concrete_after_simplify).
+_CHECK_SIMPLIFY = bool(os.environ.get("PUSHAN_SYMBOLIZER_CHECK_SIMPLIFY"))
 
 _SNAPSHOT_PLUGINS = ("memory", "registers")
 
@@ -177,6 +179,51 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
         self._eval_cache[full_key] = value
         return value
 
+    def _concrete_after_simplify(self, ast):
+        """
+        The constant `ast` simplifies to, or None when it stays symbolic.
+
+        Constant propagation asks this of every value that depends on the stack pointer, and it asks again
+        every time such a value is read: out of a temporary, out of a register, out of the stack.  The answer
+        is a function of the expression alone -- the simplifier does not look at the state -- and getting it
+        is a round trip through z3, which on a Themida sample was four fifths of the time of the whole
+        constant propagation.  Remember it per expression.
+
+        Disable with project.symbolizer_cache_simplify = False; with
+        PUSHAN_SYMBOLIZER_CHECK_SIMPLIFY=1 every remembered answer is checked against a fresh one.
+        """
+        solver = self.state.solver
+        if not getattr(self.project, "symbolizer_cache_simplify", True):
+            simplified = solver.simplify(ast)
+            return None if solver.symbolic(simplified) else simplified
+
+        try:
+            key = ast.cache_key
+        except AttributeError:
+            simplified = solver.simplify(ast)
+            return None if solver.symbolic(simplified) else simplified
+
+        cache = self.__dict__.get("_simplify_cache")
+        if cache is None:
+            cache = self._simplify_cache = {}
+            self.simplify_cache_hits = self.simplify_cache_misses = 0
+        hit = cache.get(key, _EVAL_MISSING)
+        if hit is not _EVAL_MISSING:
+            self.simplify_cache_hits += 1
+            if _CHECK_SIMPLIFY:
+                simplified = solver.simplify(ast)
+                fresh = None if solver.symbolic(simplified) else simplified
+                if (fresh is None) != (hit is None) or (fresh is not None and fresh.args[0] != hit.args[0]):
+                    print("SIMPLIFY MISMATCH: remembered %r, now %r, for %r" % (hit, fresh, ast))
+            return hit
+
+        self.simplify_cache_misses += 1
+        if len(cache) >= getattr(self.project, "symbolizer_simplify_cache_size", 200000):
+            cache.clear()
+        simplified = solver.simplify(ast)
+        hit = cache[key] = None if solver.symbolic(simplified) else simplified
+        return hit
+
     def _handle_vex_expr_DataSensitiveRdTmp(self, expr):
         return self._handle_vex_expr_RdTmp(expr)
 
@@ -257,8 +304,8 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
                             if self.state.globals['is_constant_propagation']:
                                 #     # we use simplifier for vm protect because there are, mba replacements in the replacement solver, so we cannot use
                                 #     # a solver without those.
-                                tmp_simp_result = self.state.solver.simplify(result)
-                                if not self.state.solver.symbolic(tmp_simp_result):
+                                tmp_simp_result = self._concrete_after_simplify(result)
+                                if tmp_simp_result is not None:
                                     simp_result = tmp_simp_result
                                 else:
                                     simp_result = result
@@ -1016,6 +1063,13 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         if _CHECK_SNAPSHOTS:
             print("SNAPSHOT CHECK: %d comparisons, %d decided differently by the digests"
                   % (self.snapshot_comparisons, self.snapshot_mismatches))
+        if getattr(self._engine, "simplify_cache_misses", 0):
+            l.info("simplifications of stack-pointer dependent values: %d asked, %d remembered",
+                   self._engine.simplify_cache_hits + self._engine.simplify_cache_misses,
+                   self._engine.simplify_cache_hits)
+            print("SIMPLIFY CACHE: %d asked, %d remembered"
+                  % (self._engine.simplify_cache_hits + self._engine.simplify_cache_misses,
+                     self._engine.simplify_cache_hits))
 
         for node in graph.nodes():
             ## end points which are not reachable are skippe from replacements collections
