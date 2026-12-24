@@ -33,6 +33,11 @@ return block has lost a predecessor that way, a predecessor that reaches it thro
 conditional jump gets a copy of the block of its own.  Everything else keeps the shared block: where
 two paths simply meet again in front of a common ``return 0;`` (``if (c) A; else B; return 0;``)
 there is nothing to gain from saying ``return 0;`` twice.
+
+What is not done here: giving early exits out of loops (``if (failed) goto out; ... out: return;``)
+their own return block.  It was tried; the structurer then takes one of the new return blocks for
+the loop's successor and nests the rest of the function inside the loop.  Those gotos are replaced
+after structuring instead, by :func:`replace_gotos_to_returns`.
 """
 from typing import List, Optional
 import logging
@@ -149,3 +154,70 @@ def duplicate_returns(graph) -> int:
     if added:
         _l.debug("Gave %d paths their own return statement.", added)
     return added
+
+
+def replace_gotos_to_returns(seq_node) -> int:
+    """
+    In structured code, turn every ``goto L;`` whose label stands in front of nothing but a ``return`` into
+    that return statement, and drop the label once nothing jumps to it (in place).
+
+    :param seq_node: The root of the structured tree.
+    :return:         The number of gotos replaced.
+    """
+    from .sequence_walker import SequenceWalker  # pylint:disable=import-outside-toplevel
+
+    blocks: List[Block] = []
+
+    def collect(block, **kwargs):  # pylint:disable=unused-argument
+        blocks.append(block)
+
+    SequenceWalker(handlers={Block: collect}).walk(seq_node)
+
+    returning = {}
+    for block in blocks:
+        ret = _pure_return(block)
+        if ret is not None:
+            returning.setdefault(block.addr, []).append((block, ret))
+
+    def target_of(block):
+        statements = getattr(block, "statements", None)
+        if not statements or type(statements[-1]) is not Jump:
+            return None
+        target = statements[-1].target
+        if not (isinstance(target, Const) and isinstance(target.value, int)):
+            return None
+        candidates = returning.get(target.value)
+        if not candidates:
+            return None
+        idx = statements[-1].target_idx
+        if idx is not None:
+            candidates = [c for c in candidates if c[0].idx == idx]
+        return candidates[0] if len(candidates) == 1 else None
+
+    replaced = 0
+    for block in blocks:
+        hit = target_of(block)
+        if hit is None or hit[0] is block:
+            continue
+        block.statements = block.statements[:-1] + [_copy_return(hit[1])]
+        replaced += 1
+    if not replaced:
+        return 0
+
+    # labels nothing jumps to any more
+    still_targeted = set()
+    for block in blocks:
+        for stmt in getattr(block, "statements", None) or ():
+            if type(stmt) is Jump and isinstance(stmt.target, Const):
+                still_targeted.add(stmt.target.value)
+            elif type(stmt) is ConditionalJump:
+                for target in (stmt.true_target, stmt.false_target):
+                    if isinstance(target, Const):
+                        still_targeted.add(target.value)
+    for addr, entries in returning.items():
+        if addr in still_targeted:
+            continue
+        for block, _ in entries:
+            if any(isinstance(s, Label) for s in block.statements):
+                block.statements = [s for s in block.statements if not isinstance(s, Label)]
+    return replaced

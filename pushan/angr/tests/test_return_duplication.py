@@ -4,7 +4,8 @@ import networkx
 from ailment import Block
 from ailment.expression import BinaryOp, Const, Load, Register
 from ailment.statement import Assignment, Call, ConditionalJump, Jump, Label, Return, Store
-from angr.analyses.decompiler.return_duplication import duplicate_returns
+from angr.analyses.decompiler.return_duplication import duplicate_returns, replace_gotos_to_returns
+from angr.analyses.decompiler.structuring.structurer_nodes import SequenceNode, ConditionNode, LoopNode, CodeNode
 
 EAX, RBX = 16, 40
 RET = 0x9000
@@ -202,6 +203,53 @@ def test_statements_are_not_mutated():
     g.add_edges_from([(a, r), (b, r)])
     duplicate_returns(g)
     assert original.ret_exprs == exprs and isinstance(original.ret_exprs[0], Register)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# after structuring: a goto to a bare return is a return
+# ---------------------------------------------------------------------------------------------------------
+
+def _loop_with_early_exit(target=RET, ret_exprs=()):
+    """do { A; if (x) goto RET; B; } while (c);  ...;  RET: return;"""
+    bail = block(0x1010, goto(target))
+    body = SequenceNode(0x1000, nodes=[
+        block(0x1000, Call(None, c(0x401000, 64), args=[])),
+        ConditionNode(0x1008, None, BinaryOp(None, "CmpEQ", [reg(RBX, 64), c(0, 64)], False, bits=1), bail),
+        CodeNode(block(0x1020, Call(None, c(0x402000, 64), args=[])), None),
+    ])
+    loop = LoopNode("do-while", BinaryOp(None, "CmpNE", [reg(RBX, 64), c(1, 64)], False, bits=1), body, addr=0x1000)
+    last = block(RET, Label(None, "LABEL_9000", ins_addr=RET), Return(7, list(ret_exprs), ins_addr=0x1234))
+    seq = SequenceNode(0x1000, nodes=[loop, block(0x3000, Call(None, c(0x403000, 64), args=[])), last])
+    return seq, bail, last
+
+
+def test_goto_to_a_bare_return_becomes_the_return():
+    """samples/blaster_vmp: ``if (sock == -1) goto LABEL;`` in a loop, ``LABEL: return;`` at the end."""
+    seq, bail, last = _loop_with_early_exit()
+    assert replace_gotos_to_returns(seq) == 1
+    (only,) = bail.statements
+    assert isinstance(only, Return) and only is not last.statements[-1] and only.ret_exprs == []
+    assert only.idx == 7 and only.ins_addr == 0x1234
+    # nothing jumps to the label any more
+    assert [type(x).__name__ for x in last.statements] == ["Return"]
+    assert replace_gotos_to_returns(seq) == 0
+    # a value is returned the same way
+    seq, bail, last = _loop_with_early_exit(ret_exprs=[c(0)])
+    assert replace_gotos_to_returns(seq) == 1 and bail.statements[0].ret_exprs[0].value == 0
+
+
+def test_gotos_elsewhere_stay():
+    seq, bail, last = _loop_with_early_exit(target=0x3000)        # to a block that does something
+    before = list(bail.statements)
+    assert replace_gotos_to_returns(seq) == 0
+    assert bail.statements == before and isinstance(last.statements[0], Label)
+    seq, bail, last = _loop_with_early_exit(target=0x7777)        # to nowhere in the tree
+    assert replace_gotos_to_returns(seq) == 0
+    # one goto replaced, another jump to the label remains: the label stays
+    seq, bail, last = _loop_with_early_exit()
+    seq.nodes.insert(1, block(0x2000, setv(1), cond(RET, 0x3000)))
+    assert replace_gotos_to_returns(seq) == 1
+    assert isinstance(last.statements[0], Label)
 
 
 if __name__ == "__main__":

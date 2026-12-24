@@ -24,7 +24,7 @@ from .utils import remove_labels
 from .sequence_walker import SequenceWalker
 from .stack_temp_forwarding import forward_stack_temps, simplify_merged_logic, callee_saved_register_ranges
 from .jump_targets import retarget_jumps_to_successors
-from .return_duplication import duplicate_returns
+from .return_duplication import duplicate_returns, replace_gotos_to_returns
 
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg.cfg_model import CFGModel
@@ -298,6 +298,12 @@ class Decompiler(Analysis):
         seq_node = self._run_post_structuring_simplification_passes(
             seq_node, binop_operators=cache.binop_operators, goto_manager=s.goto_manager, graph=clinic.graph
         )
+        # ``goto out;`` with ``out: return;`` is a return
+        if DUPLICATE_RETURNS:
+            try:
+                replace_gotos_to_returns(seq_node)
+            except Exception:  # pylint:disable=broad-except
+                l.warning("Replacing gotos to return statements failed; continuing without it.", exc_info=True)
         self._update_progress(85.0, text="Generating code")
 
         # update memory data
