@@ -101,6 +101,7 @@ a VEX flag-helper call):
 | newstar_infect_vmp | 82 | 27 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
 | simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
+| smt_no_solve_ultra_vmp | 144 | 21 | 4 | 0 |
 | smt_no_solve_vmp | 133 | 21 | 4 | 0 |
 | uoftctf_2025-highlyoptimized | 166 | 164 | 0 | 0 |
 
