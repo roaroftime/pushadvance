@@ -85,6 +85,7 @@ a VEX flag-helper call):
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
 | blaster_vmp | 223 | 82 | 19 | 0 |
+| cairuh_vmp | 421 | 218 | 28 | 5 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
 | just_if_themida | 19 | 11 | 1 | 0 |
@@ -107,9 +108,12 @@ a VEX flag-helper call):
 
 `newstar_backdoor_vmp` is longer than upstream's because it now contains the
 twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
-structures, which upstream's output had dropped. The two flag-helper lines
+structures, which upstream's output had dropped. Two of the flag-helper lines
 that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
-the frontier list).
+the frontier list). `cairuh_vmp` needs 4 GB and an hour; its five are the
+flags the VM saves and restores around the native calls it leaves the VM
+for (`rand`, `strcat`), stored into the context it rebuilds on the way back
+in, and that context is not recognised as dead yet.
 
 `netsky1_vmp` (a process killer: enumerate processes, compare the module name,
 terminate) is the first of the larger samples; all eight of its branch
@@ -857,7 +861,7 @@ without, on `loop_ultra_vmp`).
   `goto`.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
-* The larger samples (`huffman`, `cairuh`, `curl`, the Themida builds of the
+* The larger samples (`huffman`, `curl`, the Themida builds of the
   malware samples, …) have not been regenerated on this fork yet. With the two
   memory fixes the small Themida samples fit in 3 GB, but the larger ones
   still do not fit in 3–4 GB: what remains is the front end's working data.
