@@ -794,6 +794,8 @@ def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
 # class of its own, a call does that to every register that is not callee-saved, and where paths meet
 # only what holds on all of them survives.  A copy between two locations already in one class is removed.
 
+
+
 def callee_saved_register_ranges(arch, cc=None) -> List[Tuple[int, int]]:
     """
     (offset, size) of the general purpose registers a callee preserves, for the given calling convention
@@ -942,7 +944,7 @@ def _remove_redundant_copies(graph, callee_saved=()) -> int:
     if changed:
         return 0  # no fixed point within the budget: touch nothing
 
-    removed = 0
+    candidates: Dict[object, Set[int]] = {}
     for block in order:
         state = block_in(block)
         if state is None:
@@ -950,9 +952,132 @@ def _remove_redundant_copies(graph, callee_saved=()) -> int:
         redundant: Set[int] = set()
         run(block, state, redundant)
         if redundant:
+            candidates[block] = redundant
+
+    # an assignment to a register is one of several definitions of it, and variable recovery has given each
+    # its own variable.  with the copy gone the reads behind it are reached by an earlier definition, so they
+    # must carry that definition's variable -- otherwise that definition seems to have no more than its other
+    # uses, gets folded into one of them, and the reads are left with a variable nothing assigns
+    # (samples/blaster_vmp: ``v4 = v23 + 1`` with no ``v23 = ...`` anywhere).
+    removed = 0
+    for block, redundant in candidates.items():
+        keep: Set[int] = set()
+        for idx in sorted(redundant):
+            stmt = block.statements[idx]
+            is_register_copy = isinstance(stmt, Stmt.Assignment) and isinstance(stmt.dst, Expr.Register)
+            if is_register_copy and getattr(stmt.dst, "variable", None) is not None:
+                if not _relink_register_reads(graph, block, idx, stmt.dst, candidates):
+                    keep.add(idx)
+        redundant -= keep
+        if redundant:
             block.statements = [st for i, st in enumerate(block.statements) if i not in redundant]
             removed += len(redundant)
     return removed
+
+
+def _register_written(stmt) -> Optional[Expr.Register]:
+    if isinstance(stmt, Stmt.Assignment) and isinstance(stmt.dst, Expr.Register):
+        return stmt.dst
+    if isinstance(stmt, Stmt.Call) and isinstance(stmt.ret_expr, Expr.Register):
+        return stmt.ret_expr
+    return None
+
+
+def _reaching_register_definitions(graph, block, idx: int, reg: Expr.Register):
+    """
+    The assignments that may have written `reg` last when control arrives at statement `idx` of `block`
+    (that statement itself not counted): a list of (block, index, destination expression), or None if the
+    register may still hold what it held on entry to the function or was last written only in part.
+    """
+    me = (reg.reg_offset, reg.size)
+
+    def scan(b, upto):
+        for j in range(upto - 1, -1, -1):
+            if b is block and j == idx:
+                continue
+            dst = _register_written(b.statements[j])
+            if dst is None or not _regs_overlap((dst.reg_offset, dst.size), me):
+                continue
+            return (b, j, dst) if (dst.reg_offset, dst.size) == me else False
+        return None
+
+    first = scan(block, idx)
+    if first is False:
+        return None
+    if first is not None:
+        return [first]
+    found = []
+    seen = set()
+    work = list(graph.predecessors(block))
+    if not work:
+        return None
+    while work:
+        b = work.pop()
+        if b in seen:
+            continue
+        seen.add(b)
+        hit = scan(b, len(b.statements))
+        if hit is False:
+            return None
+        if hit is not None:
+            found.append(hit)
+            continue
+        preds = list(graph.predecessors(b))
+        if not preds:
+            return None  # the entry of the function, and nothing has assigned the register
+        work.extend(preds)
+    return found or None
+
+
+def _expressions(node, depth=0):
+    """Every expression in a statement (or expression), the node itself included."""
+    if depth > 200:
+        return
+    yield node
+    for attr in ("operands", "args", "ret_exprs"):
+        children = getattr(node, attr, None)
+        if isinstance(children, (list, tuple)):
+            for child in children:
+                if isinstance(child, (Expr.Expression, Stmt.Statement)):
+                    yield from _expressions(child, depth + 1)
+    for attr in ("operand", "addr", "data", "src", "dst", "condition", "target", "ret_expr", "fp_ret_expr", "cond",
+                 "iftrue", "iffalse", "guard", "alt", "dirty_expr"):
+        child = getattr(node, attr, None)
+        if isinstance(child, (Expr.Expression, Stmt.Statement)):
+            yield from _expressions(child, depth + 1)
+
+
+def _relink_register_reads(graph, block, idx: int, dst: Expr.Register, being_removed) -> bool:
+    """
+    Before the assignment to `dst` at statement `idx` of `block` is removed as a redundant copy: give every
+    register expression that carries its variable the variable of the definition that reaches from now on.
+
+    :return: False if that cannot be done -- no single earlier definition, or one that is being removed in the
+             same round -- in which case the assignment has to stay.
+    """
+    definitions = _reaching_register_definitions(graph, block, idx, dst)
+    if not definitions:
+        return False
+    variables = []
+    for b, j, d in definitions:
+        if j in being_removed.get(b, ()):
+            return False
+        var = getattr(d, "variable", None)
+        if var is None:
+            return False
+        if not any(var is v for v in variables):
+            variables.append(var)
+    if len(variables) != 1:
+        return False
+    old, new = dst.variable, variables[0]
+    if old is new:
+        return True
+    for b in graph.nodes():
+        for stmt in getattr(b, "statements", None) or ():
+            for node in _expressions(stmt):
+                if isinstance(node, Expr.Register) and getattr(node, "variable", None) is old:
+                    node.variable = new
+    return True
 
 
 def forward_stack_temps(graph, arch=None, callee_saved=()) -> int:

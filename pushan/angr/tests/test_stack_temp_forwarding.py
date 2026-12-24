@@ -610,6 +610,72 @@ def test_copy_chain_that_closes_in_a_loop():
     assert isinstance(entry.statements[0], Store), "the initialisation stays"
 
 
+def _rv(reg, variable):
+    r = _r(reg)
+    r.variable = variable
+    return r
+
+
+def _register_copy_blocks(first_variable, second_variable, extra_pred=False, first_def=True):
+    """
+    samples/blaster_vmp, the loop counter kept in a callee-saved register across two calls:
+
+        head:  esi = v4;  f(esi);  v8 = esi;              (esi is variable A here)
+        next:  esi = v8;  v4 = esi + 1;  return v4        (and variable B here)
+    """
+    V4, V8 = -0x1c0, -0x1c8
+    head = ([Assignment(next(_ids), _rv(ESI, first_variable), ld(V4, 8))] if first_def else []) + [
+        Call(next(_ids), Const(next(_ids), None, 0x402000, 64), calling_convention=CC, args=[_rv(ESI, first_variable)]),
+        st(V8, _rv(ESI, first_variable), size=8),
+        Jump(next(_ids), Const(next(_ids), None, 0x1100, 64)),
+    ]
+    use = _rv(ESI, second_variable)
+    nxt = [
+        Assignment(next(_ids), _rv(ESI, second_variable), ld(V8, 8)),
+        st(V4, BinaryOp(next(_ids), "Add", [use, c(1, 64)], False, bits=64), size=8),
+        Return(next(_ids), [ld(V4, 8)]),
+    ]
+    if extra_pred:
+        other = [Assignment(next(_ids), _rv(ESI, "C"), ld(V4, 8)), st(V8, _rv(ESI, "C"), size=8),
+                 Jump(next(_ids), Const(next(_ids), None, 0x1100, 64))]
+        entry = [ConditionalJump(next(_ids), BinaryOp(next(_ids), "CmpNE", [_r(EAX), c(0, 64)], False, bits=1),
+                                 Const(next(_ids), None, 0x1000, 64), Const(next(_ids), None, 0x1200, 64))]
+        g, blocks = graph(entry, head, nxt, other, edges=[(0, 1), (0, 3), (1, 2), (3, 2)])
+        return g, blocks[1], blocks[2], use
+    g, blocks = graph(head, nxt, edges=[(0, 1)])
+    return g, blocks[0], blocks[1], use
+
+
+def _assigns_esi(block):
+    return [x for x in block.statements if isinstance(x, Assignment) and isinstance(x.dst, Register)
+            and x.dst.reg_offset == ESI[0]]
+
+
+def test_removed_register_copy_hands_its_reads_to_the_earlier_definition():
+    callee_saved = [ESI]
+    g, head, nxt, use = _register_copy_blocks("A", "B")
+    forward_stack_temps(g, arch=_amd64(), callee_saved=callee_saved)
+    # the second assignment of esi is gone, and what read it now reads the first one's variable
+    assert not _assigns_esi(nxt) and len(_assigns_esi(head)) == 1
+    assert use.variable == "A"
+    # without variables on the expressions there is nothing to relink
+    g, head, nxt, use = _register_copy_blocks(None, None)
+    forward_stack_temps(g, arch=_amd64(), callee_saved=callee_saved)
+    assert not _assigns_esi(nxt)
+
+
+def test_register_copy_stays_when_no_single_definition_can_take_its_reads():
+    callee_saved = [ESI]
+    # two paths with two different definitions (variables A and C) arrive at the copy
+    g, head, nxt, use = _register_copy_blocks("A", "B", extra_pred=True)
+    forward_stack_temps(g, arch=_amd64(), callee_saved=callee_saved)
+    assert len(_assigns_esi(nxt)) == 1 and use.variable == "B"
+    # the register still holds what it held when the function was entered
+    g, head, nxt, use = _register_copy_blocks("A", "B", first_def=False)
+    forward_stack_temps(g, arch=_amd64(), callee_saved=callee_saved)
+    assert len(_assigns_esi(nxt)) == 1 and use.variable == "B"
+
+
 def test_copy_chain_broken_by_a_write():
     # esi is not callee-saved here: the calls in between may change it
     g, bs = _copy_loop()
