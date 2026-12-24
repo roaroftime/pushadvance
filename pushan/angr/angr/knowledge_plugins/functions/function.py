@@ -2,8 +2,8 @@ import os
 import logging
 import networkx
 import itertools
-from collections import defaultdict
-from typing import Union, Optional, Iterable, Set
+from collections import defaultdict, OrderedDict
+from typing import Union, Optional, Iterable, Set, Tuple
 from typing import Type
 
 from itanium_demangler import parse
@@ -30,6 +30,47 @@ l = logging.getLogger(name=__name__)
 from ...sim_type import SimTypeFunction, parse_defns
 from ...calling_conventions import SimCC
 from ...project import Project
+
+
+class _BlockCacheBudget:
+    """
+    Keeps the number of lifted blocks that all functions together hold in their block caches bounded.
+
+    Every Function caches the Block objects it hands out, and a Block keeps what was computed from it --
+    its VEX, and its capstone disassembly, which is by far the larger.  Nothing ever emptied those caches.
+    A CFG of a protected binary's memory dump finds a hundred thousand "functions" (most of them data) and
+    asks each for its blocks while it classifies them; the disassembly of every block ever looked at stayed
+    alive, and two and a half gigabytes were gone before the actual analysis had started.
+
+    The caches stay what they are, caches: the least recently used entries are dropped once there are more
+    than `limit` in total, and a block that is asked for again is lifted again.
+    """
+
+    def __init__(self, limit: int = 4096):
+        self.limit = limit
+        # (id of a function's cache dict, address) -> that dict.  (the dict, not the function: a Function has
+        # __slots__ and cannot be weakly referenced, and a strong reference to it would keep it alive)
+        self._entries: "OrderedDict[Tuple[int, int], dict]" = OrderedDict()
+
+    def added(self, function, addr: int) -> None:
+        cache = function._block_cache  # pylint:disable=protected-access
+        key = (id(cache), addr)
+        self._entries[key] = cache
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.limit:
+            (_, old_addr), old_cache = self._entries.popitem(last=False)
+            old_cache.pop(old_addr, None)
+
+    def touch(self, function, addr: int) -> None:
+        key = (id(function._block_cache), addr)  # pylint:disable=protected-access
+        if key in self._entries:
+            self._entries.move_to_end(key)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_CACHED_BLOCKS = _BlockCacheBudget()
 
 
 class Function(Serializable):
@@ -375,6 +416,7 @@ class Function(Serializable):
         if addr in self._block_cache:
             b = self._block_cache[addr]
             if size is None or b.size == size:
+                _CACHED_BLOCKS.touch(self, addr)
                 return b
             else:
                 # size seems to be updated. remove this cached entry from the block cache
@@ -389,6 +431,7 @@ class Function(Serializable):
             # update block_size dict
             self._block_sizes[addr] = block.size
         self._block_cache[addr] = block
+        _CACHED_BLOCKS.added(self, addr)
         return block
 
     # compatibility

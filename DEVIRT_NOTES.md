@@ -763,6 +763,17 @@ label goes when nothing jumps to it any more.
   (`ailment/statement.py`). `Return.replace` appended the expression being
   *searched for* in place of every return value that did not contain it. Found
   by the forwarding fuzzer, whose functions return two values.
+* **Every function kept every block it had ever lifted**
+  (`knowledge_plugins/functions/function.py`). The Themida samples are memory
+  dumps, and their scripts begin with a whole-image `CFGFast`, which finds a
+  hundred thousand "functions" in a 3.7 MB dump (most of them data). A census
+  of live objects showed 340,000 capstone instructions alive: each `Function`
+  caches the `Block` objects it hands out, a `Block` keeps its disassembly,
+  and nothing ever emptied those caches. `just_if_themida` — one `if` — was
+  killed at 3 GB after six minutes, before the VM analysis had started. The
+  caches are bounded in total now (the least recently used blocks go). The
+  sample runs through in 27 minutes with a peak of 2.8 GB, `loop_themida` in 17
+  minutes with 2.0 GB.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual
@@ -820,12 +831,15 @@ rebuilt image picks it up by itself.
 
 A full run spends nearly all its time recovering the control-flow graph and
 writes the decompiler's input to `decompiled_dump.json.gz`;
-`tools/replay_decompile.py` reloads that and runs only the decompiler. For the
-VMProtect samples the replay output is identical to the pipeline's; for the
-Themida samples it differs in one line, because the replay does not install
-the hooks of the sample's `script.py` and so sees `scanf` with one argument
-instead of two. The passes add no measurable time (62 s with, 62 s without, on
-`loop_ultra_vmp`).
+`tools/replay_decompile.py` reloads that and runs only the decompiler. The
+replay output is identical to the pipeline's: `loop_vmp`, `just_if_vmp`,
+`smt_no_solve_vmp`, `just_if_themida` and `loop_themida`, run through the whole
+pipeline again after their references had been produced by replay, came out
+byte for byte the same. (The replay takes the binary and its `main_opts` from
+the sample's `script.py`; when it cannot read them it loads the image at the
+wrong base and the output is visibly wrong — bare addresses for strings,
+unfolded opaque predicates.) The passes add no measurable time (62 s with, 62 s
+without, on `loop_ultra_vmp`).
 
 ## Known frontier
 
