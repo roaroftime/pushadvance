@@ -8,7 +8,8 @@ are now kept.  A VM also parks stack addresses in its own context; those must no
 scratch slots become untouchable.
 """
 from ailment import Block
-from ailment.expression import BinaryOp, Convert, Const, Load, Register, StackBaseOffset
+from ailment.expression import BinaryOp, Convert, Const, DirtyExpression, Load, Register, StackBaseOffset, \
+    VEXCCallExpression
 from ailment.statement import Assignment, Store, Call, Return, ConditionalJump
 from angr.analyses.decompiler.stack_temp_forwarding import lowest_escaped_stack_offset as lowest, \
     escaped_stack_offsets
@@ -104,6 +105,29 @@ def test_bases_of_indexed_accesses():
     assert end(b, {-0x40}) == -0x40
     assert end(blk(cookie, call(sb(-0x108))), {-0x108}) == -0x108
     assert end(b, set()) is None
+
+
+def test_flag_words_are_not_addresses():
+    """
+    samples/hunatcha_themida: the VM saves the flags of ``add esp, 8`` in its context, at a static address.  That
+    word is computed from the stack pointer but is not a pointer, and counting it made every scratch slot above
+    it untouchable (267 lines of output instead of 32).
+    """
+    flags = DirtyExpression(None, VEXCCallExpression(None, "x86g_calculate_eflags_all",
+                                                     (c(3, 32), sb(-0x41c), c(8, 32), c(0, 32)), bits=32), bits=32)
+    word = BinaryOp(None, "Or", [flags, c(0x202, 32)], False, bits=32)
+    b = blk(Store(None, c(0x4260bed), word, 4, "Iend_LE"), call(sb(-0x314), c(0x100)))
+    assert lowest(b, leaving_only=True) == -0x314
+    assert lowest(b) == -0x41c, "every value use counts for the cautious callers"
+    cond = VEXCCallExpression(None, "amd64g_calculate_condition", (c(4), c(3), sb(-0x90), c(8), c(0)), bits=64)
+    assert lowest(blk(Return(None, [cond])), leaving_only=True) is None
+    # neither is the outcome of a comparison
+    same = BinaryOp(None, "CmpEQ", [sb(-0x70), Register(None, None, 24, 64)], False, bits=1)
+    assert lowest(blk(call(same), Store(None, c(0x404000), Convert(None, 1, 32, False, same), 4, "Iend_LE")),
+                  leaving_only=True) is None
+    # a helper that hands back an address is still one
+    seg = VEXCCallExpression(None, "x86g_use_seg_selector", (c(0), c(0), c(0), sb(-0x50)), bits=64)
+    assert lowest(blk(Store(None, c(0x404000), seg, 8, "Iend_LE")), leaving_only=True) == -0x50
 
 
 if __name__ == "__main__":

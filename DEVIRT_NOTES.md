@@ -22,6 +22,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 35 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … }` |
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 35 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
+| hunatcha_themida (real malware, 32-bit) | Themida | 38 lines, loop test and `if` are flag-helper expressions, strings are bare addresses | 32 lines, `for (v2 = 0; table[v2]; v2 += 1) { …; if (v6) {…} }`, `strcat(&v1, "\\updater.exe")` |
 
 Each matches the original source (`if (input == 5) … else …`,
 `for (i = 0; i < 5; i++) k = k + 1;`). `loop_vmp` in full:
@@ -86,6 +87,7 @@ a VEX flag-helper call):
 | --- | ---: | ---: | ---: | ---: |
 | blaster_vmp | 223 | 82 | 19 | 0 |
 | cairuh_vmp | 421 | 205 | 28 | 5 |
+| hunatcha_themida | 38 | 32 | 2 | 0 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
 | just_if_themida | 19 | 11 | 1 | 0 |
@@ -133,7 +135,12 @@ while the VM-aware CFG recovery had 3,200 blocks, `smt_no_solve_themida` and
 Most of that memory was one quadratic cache in claripy (see "Memory quadratic
 in the length of the traced path" below). With it fixed,
 `newstar_backdoor_ultra_vmp` runs through in 45 minutes with a peak of 3.7 GB,
-and its output is the same program as the non-ultra build's. The three CTF
+and its output is the same program as the non-ultra build's.
+`hunatcha_themida` (21,000 traced blocks) needed a second round of that, in
+the symbolizer (see "The symbolizer remembered far more per node than it
+reads"): it runs through in five and a half hours with a peak of 5.1 GB, and
+its 32 lines are the routine as it was written, loop, condition and strings.
+The three CTF
 virtual machines in the table are not VMProtect or Themida at all — they are
 hand-written interpreters, and what is decompiled is the bytecode program they
 run.
@@ -728,6 +735,14 @@ label goes when nothing jumps to it any more.
   above it: in `blaster_vmp` the `sockaddr` for `connect(s, &sa, 16)` is the
   highest object passed to a call, and the socket array, used as
   `*(&v18 + 4 * i)` but never passed, starts exactly 16 bytes above it.
+  One thing that looked like an address leaving was not one: Themida saves
+  the flags in its context, at a static address, and the flags of
+  `add esp, 8` are computed from the stack pointer. Counted as a stack
+  address stored outside the frame, that one word put every scratch slot of
+  `hunatcha_themida` under protection, and the output was 267 lines of flag
+  words assigned to two slots nobody reads. A flag word or the outcome of a
+  comparison says something about its operands but is none of them; with
+  that, the same run gives 32 lines.
 * **Adjacent conversions were folded even when they are a mask**
   (`peephole_optimizations/remove_cascading_conversions.py`). Every
   `Conv(b->c, Conv(a->b, x))` became `x` (if `a == c`) or `Conv(a->c, x)`.
@@ -825,7 +840,9 @@ label goes when nothing jumps to it any more.
 
   The output of `loop_vmp`, `loop_themida` and `just_if_vmp` is unchanged, and
   they need a little less of everything (`loop_themida` 928 s and 1.87 GB
-  instead of 1,015 s and 1.99 GB).
+  instead of 1,015 s and 1.99 GB). `hunatcha_themida` peaks at 5.1 GB and
+  finishes; at the point where the last attempt was killed it holds 4.5 GB
+  instead of 6.8.
 * **Constant propagation asked z3 the same question again at every read**
   (`analyses/symbolizer/symbolizer.py`). For every value that depends on the
   stack pointer the last symbolizer run asks whether it simplifies to a
@@ -944,7 +961,9 @@ without, on `loop_ultra_vmp`).
   and a Themida handler is several hundred statements: `hunatcha_themida` had
   20,000 nodes and four million `Put` statements alive a third of the way in.
   The copies cannot simply be shared, because later passes rewrite statements
-  in place. `hunatcha_ultra_vmp` needs time instead: three hours were not
+  in place. (`hunatcha_themida` itself fits since the symbolizer keeps less,
+  but takes five and a half hours, three of them in the symbolizer's last
+  run.) `hunatcha_ultra_vmp` needs time instead: three hours were not
   enough for its symbolizer.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only

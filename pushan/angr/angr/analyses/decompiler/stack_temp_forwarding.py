@@ -705,6 +705,19 @@ def lowest_escaped_stack_offset(blocks, leaving_only: bool = False) -> Optional[
     return min(offsets) if offsets else None
 
 
+_FLAG_HELPERS = ("calculate_eflags", "calculate_rflags", "calculate_condition")
+
+
+def _is_flag_word(expr) -> bool:
+    """A VEX flag helper or a comparison: what it yields says something about its operands but is none of them."""
+    if isinstance(expr, Expr.VEXCCallExpression):
+        name = expr.cee_name if isinstance(expr.cee_name, str) else ""
+        return any(helper in name for helper in _FLAG_HELPERS)
+    if isinstance(expr, Expr.BinaryOp):
+        return expr.op.startswith("Cmp") or expr.op in ("LogicalAnd", "LogicalOr")
+    return False
+
+
 def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
     """
     The stack offsets whose addresses are used as values somewhere in the given blocks.
@@ -756,6 +769,10 @@ def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
             for arg in expr.args or ():
                 value(arg, True, depth + 1)
             return
+        if _is_flag_word(expr):
+            # the flags of ``add esp, 8`` are computed from the stack pointer, and a VM that saves them in its
+            # context stores that word at a static address.  A flag word or a truth value is not the address.
+            leaves = False
         for child in children(expr):
             value(child, leaves, depth + 1)
 
