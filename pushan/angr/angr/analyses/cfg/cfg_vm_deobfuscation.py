@@ -3962,6 +3962,15 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):    # pylint: disable=abstrac
 
     # Private methods - creation of stuff (SimSuccessors, CFGNode, call-stack, etc.)
 
+    def _fast_cfg_block_sizes(self):
+        sizes = self.__dict__.get("_fast_cfg_block_size_by_addr")
+        if sizes is None:
+            sizes = {}
+            for n in self.cfg_fast_graph.model.nodes():
+                sizes.setdefault(n.addr, n.size)
+            self._fast_cfg_block_size_by_addr = sizes
+        return sizes
+
     def _get_simsuccessors(self, addr, job, current_function_addr=None):
         """
         Create the SimSuccessors instance for a block.
@@ -3985,10 +3994,9 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):    # pylint: disable=abstrac
                     block_size = n.size
                     break
         elif self.cfg_fast_graph is not None:
-            for n in self.cfg_fast_graph.model.nodes():
-                if n.addr == addr:
-                    block_size = n.size
-                    break
+            # the size of the first node of the fast CFG at this address, from a table built once: this
+            # used to walk every node of the fast CFG for every block the exploration runs
+            block_size = self._fast_cfg_block_sizes().get(addr)
         if block_size is None and self.deobfuscation_end_addr and addr in self.deobfuscation_end_addr:
             #This is for spearating overlapping blocks in the non vpc sensitive blocks at the exit of the VMs
             smallest_gap = 100

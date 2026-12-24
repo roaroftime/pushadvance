@@ -17,7 +17,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${PUSHAN_IMAGE:-pushan-artifact:latest}"
 SRC="$REPO/pushan/angr/angr"
 DST=/opt/pushan/lib/python3.12/site-packages/angr
-DIRS="${PUSHAN_DEV_DIRS:-knowledge_plugins/functions/function.py analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py analyses/decompiler/jump_targets.py analyses/decompiler/rep_string_loops.py analyses/decompiler/string_literals.py analyses/decompiler/return_duplication.py analyses/decompiler/stack_cookie.py analyses/typehoon/simple_solver.py analyses/decompiler/structured_codegen/c.py analyses/decompiler/callsite_maker.py procedures/definitions/msvcr.py analyses/decompiler/ail_simplifier.py}"
+DIRS="${PUSHAN_DEV_DIRS:-knowledge_plugins/functions/function.py analyses/decompiler/peephole_optimizations analyses/propagator analyses/decompiler/decompiler.py analyses/decompiler/block_simplifier.py analyses/decompiler/clinic.py analyses/decompiler/block_entry_sp.py analyses/decompiler/stack_temp_forwarding.py analyses/decompiler/jump_targets.py analyses/decompiler/rep_string_loops.py analyses/decompiler/string_literals.py analyses/decompiler/return_duplication.py analyses/decompiler/stack_cookie.py analyses/typehoon/simple_solver.py analyses/decompiler/structured_codegen/c.py analyses/decompiler/callsite_maker.py procedures/definitions/msvcr.py analyses/decompiler/ail_simplifier.py analyses/symbolizer/symbolizer.py analyses/vm_deobfuscation/vm_deobfuscation.py analyses/cfg/cfg_vm_deobfuscation.py}"
 PY=/opt/pushan/bin/python
 
 MOUNTS=(-v "$REPO:/work")
@@ -37,7 +37,7 @@ for d in ${PUSHAN_DEV_AILMENT:-statement.py}; do
 done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const
-       test_block_eval test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
+       test_block_eval test_symbolizer_snapshots test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
        test_static_store_load_forwarding test_bitwise_canonicalization
        test_equality_with_offset test_propagator_logical_or test_call_defines_pointed_variable
        test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie

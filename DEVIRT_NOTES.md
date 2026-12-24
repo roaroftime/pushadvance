@@ -796,6 +796,41 @@ label goes when nothing jumps to it any more.
   caches are bounded in total now (the least recently used blocks go). The
   sample runs through in 27 minutes with a peak of 2.8 GB, `loop_themida` in 17
   minutes with 2.0 GB.
+* **The symbolizer remembered far more per node than it reads**
+  (`analyses/symbolizer/symbolizer.py`). The pass that decides which values
+  are constant runs the recovered graph three times, and on a large VM the
+  third run is where the memory went (`hunatcha_themida`, 21,000 nodes, was
+  killed there at 7 GB). Two tables grew with every node:
+  * *The input of every node.* To tell on a later visit whether a node's input
+    changed, the pass kept the whole emulator state the node was entered with
+    — solver, history, temporaries. It compares only memory and registers, and
+    of those only two facts per byte: is the byte there, and is its value TOP.
+    Each node now keeps that, as two bit sets per page; equal ones are shared,
+    and the page a digest was taken of is marked shared so that the next
+    write copies it instead of changing what the digest describes.
+    `PUSHAN_SYMBOLIZER_CHECK_SNAPSHOTS=1` keeps the pages as well, decides
+    every comparison the old way and reports any the digests would have
+    decided differently; `tests/test_symbolizer_snapshots.py` does the same on
+    random pairs of states (written to after the digest was taken, copied,
+    with page-sized values), and fails when the digest drops the TOP bits,
+    ignores page-sized values, or does not protect its page.
+  * *The replacements.* What a node records per expression was a table of
+    tables keyed by `CodeLocation`, and merely asking whether a statement had
+    an entry created one: a `CodeLocation` and a dict for every statement of
+    every node, most of them empty — 454,000 of them for the 1,630 nodes of
+    `loop_themida`. It is one table per node keyed by (statement index,
+    expression) with only what was recorded. The copy of all predecessors'
+    tables that was made whenever two states met is gone too; it was never
+    read.
+
+  The output of `loop_vmp`, `loop_themida` and `just_if_vmp` is unchanged, and
+  they need a little less of everything (`loop_themida` 928 s and 1.87 GB
+  instead of 1,015 s and 1.99 GB).
+* **A walk over the whole fast CFG for every traced block**
+  (`analyses/cfg/cfg_vm_deobfuscation.py`). Where a script passes a `CFGFast`
+  result, the VM-aware exploration looked up each block's size by walking all
+  of its nodes — 120,000 for a Themida dump — once per block it ran. It is a
+  table now.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual

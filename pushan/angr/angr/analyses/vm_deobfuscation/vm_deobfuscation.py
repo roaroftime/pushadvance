@@ -2766,14 +2766,14 @@ class VMDeobfuscation(Analysis):
                 if not node.is_simprocedure:
                     new_stmts = node.irsb.statements
 
-                    for stmt, repl_pair in value.items():
-                        for old, new in repl_pair.items():
-                            if not(isinstance(new, str) and new == "TOP"):
-                                ## This is for the next expression
-                                if stmt.stmt_idx == -2:
-                                    node.irsb.next = new
-                                else:
-                                    new_stmts[stmt.stmt_idx].replace_expression({old: new})
+                    # the node's table is keyed by (statement index, expression)
+                    for (stmt_idx, old), new in value.items():
+                        if not(isinstance(new, str) and new == "TOP"):
+                            ## This is for the next expression
+                            if stmt_idx == -2:
+                                node.irsb.next = new
+                            else:
+                                new_stmts[stmt_idx].replace_expression({old: new})
 
 
         # tmp_syb_blockwise = defaultdict(dict)

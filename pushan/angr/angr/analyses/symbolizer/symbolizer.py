@@ -1,3 +1,4 @@
+import os
 import weakref
 from collections import defaultdict
 from functools import reduce
@@ -37,6 +38,64 @@ import time
 
 debug=False
 l = logging.getLogger(name=__name__)
+
+# Diagnostic switch: keep whole emulator states per visited node, as the analysis did originally.  Only for
+# comparing memory use and results against the snapshots below.
+_KEEP_WHOLE_STATES = bool(os.environ.get("PUSHAN_SYMBOLIZER_KEEP_STATES"))
+# Diagnostic switch: keep the storage plugins next to the page digests, decide every comparison the original
+# way, and report each one where the digests would have decided differently.
+_CHECK_SNAPSHOTS = bool(os.environ.get("PUSHAN_SYMBOLIZER_CHECK_SNAPSHOTS"))
+
+_SNAPSHOT_PLUGINS = ("memory", "registers")
+
+
+class _NodeReplacements(dict):
+    """
+    What one node of the graph has recorded for its expressions: (statement index, expression) -> a constant or
+    "TOP".  `locations` has the code location of each statement that has a TOP, which is what the table of
+    symbolic expressions is keyed by.
+
+    This was a table of tables keyed by CodeLocation, in which merely asking about a statement created its
+    entry: a CodeLocation and a dict per statement of every node of the graph, most of them empty.
+    """
+
+    __slots__ = ("locations",)
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.locations = {}
+
+    def set_top(self, stmt_idx, expr, block_addr, block_id):
+        self[(stmt_idx, expr)] = "TOP"
+        if stmt_idx not in self.locations:
+            self.locations[stmt_idx] = CodeLocation(block_addr, stmt_idx, block_id=block_id)
+
+    def copy(self):
+        o = _NodeReplacements(self)
+        o.locations = dict(self.locations)
+        return o
+
+
+class _InputSnapshot:
+    """
+    What the analysis remembers of the state a node was entered with.
+
+    A later visit of the node asks one thing of its previous input: did memory or the registers change
+    (`Symbolizer.compare_concrete_states`).  The analysis used to keep the whole SimState for that -- solver,
+    history, temporaries and all -- for every node it had ever visited, which on a large VM is more than the
+    rest of the pipeline put together.
+
+    While the node is being run the snapshot holds the state's two storage plugins, because the run may still
+    write to its input state.  Afterwards the input is never written again, and the plugins are replaced by
+    what the comparison reads of them: per page, which bytes are present and which of those are TOP
+    (`Symbolizer._page_digest`).
+    """
+
+    __slots__ = ("plugins", "digests")
+
+    def __init__(self, state):
+        self.plugins = {name: state.plugins[name] for name in _SNAPSHOT_PLUGINS}
+        self.digests = None
 
 def cur_time():
     return time.perf_counter_ns() / 1000000
@@ -131,7 +190,6 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
         #     import ipdb;ipdb.set_trace()
         result = super()._handle_vex_expr(expr)
         simp_result = result
-        code_loc = CodeLocation(self.irsb.addr, self.stmt_idx, block_id=self.state.globals['cur_block_id'])
 
         cur_abstract_state = self.state.globals['abstract_state']()
 
@@ -146,8 +204,12 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
                 "last_added_state_split_cond"] is not None:
                 skip_prop = True
 
+            # what this node has recorded for this expression of this statement (see _NodeReplacements)
+            replacements = cur_abstract_state._replacements
+            repl_key = (self.stmt_idx, expr)
+
             if not skip_prop:
-                if expr in cur_abstract_state._replacements[code_loc] and (cur_abstract_state._replacements[code_loc][expr] == "TOP"):
+                if repl_key in replacements and (replacements[repl_key] == "TOP"):
                     #if the location is already symbolic then return without trying to simplify
                     return result
 
@@ -215,7 +277,7 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
                                     pass
 
 
-                        if (not skip) or (expr in cur_abstract_state._replacements[code_loc] and not (cur_abstract_state._replacements[code_loc][expr] == "TOP")):
+                        if (not skip) or (repl_key in replacements and not (replacements[repl_key] == "TOP")):
                             # if it's already been added to constants once, it means precon_sp was not in that old expression, so we try to solve it again
                             try:
                                 eval_result = self._eval_one_cached(simp_result)
@@ -227,16 +289,16 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
             # is this still needed? i think now we merge the states, and use TOP for merged values
             # Yes, this is used for VMProtect samples where late merging is needed
             if not self.state.solver.symbolic(simp_result) and \
-                    expr in cur_abstract_state._replacements[code_loc] and \
-                    not (cur_abstract_state._replacements[code_loc][expr] == "TOP") and \
-                    cur_abstract_state._replacements[code_loc][expr].con.value != simp_result.args[0]:
-                cur_abstract_state._replacements[code_loc][expr] = "TOP"
+                    repl_key in replacements and \
+                    not (replacements[repl_key] == "TOP") and \
+                    replacements[repl_key].con.value != simp_result.args[0]:
+                replacements.set_top(self.stmt_idx, expr, self.irsb.addr, self.state.globals['cur_block_id'])
 
-            elif expr not in cur_abstract_state._replacements[code_loc] and not self.state.solver.symbolic(simp_result) \
+            elif repl_key not in replacements and not self.state.solver.symbolic(simp_result) \
                     and not(isinstance(expr, pyvex.expr.Const)):
                 expr_type = expr.result_type(self.state.scratch.tyenv)
                 if expr_type == "Ity_INVALID":
-                    cur_abstract_state._replacements[code_loc][expr] = "TOP"
+                    replacements.set_top(self.stmt_idx, expr, self.irsb.addr, self.state.globals['cur_block_id'])
                     return simp_result
                 const_class = pyvex.const.ty_to_const_class(expr_type)
                 if len(simp_result.args) > 2:
@@ -247,13 +309,13 @@ class PropagatorEmulatedEngine(SimEngineFailure, SimEngineSyscall, HooksMixin, S
                         const_class = DataSensitiveU64
                     elif const_class == pyvex.const.U32:
                         const_class = DataSensitiveU32
-                    cur_abstract_state.add_replacement(code_loc, expr, pyvex.expr.Const(
+                    cur_abstract_state.add_replacement(self.stmt_idx, expr, pyvex.expr.Const(
                         const_class(simp_result.args[0], expr.block_id)))
                 else:
-                    cur_abstract_state.add_replacement(code_loc, expr, pyvex.expr.Const(const_class(simp_result.args[0])))
+                    cur_abstract_state.add_replacement(self.stmt_idx, expr, pyvex.expr.Const(const_class(simp_result.args[0])))
             ### Check if the result is symbolic now, but was constant in some previous iteration and put in the replacements. If so then remove the replacement
-            elif self.state.solver.symbolic(simp_result) and expr in cur_abstract_state._replacements[code_loc] and not (cur_abstract_state._replacements[code_loc][expr] == "TOP"):
-                cur_abstract_state._replacements[code_loc][expr] = "TOP"
+            elif self.state.solver.symbolic(simp_result) and repl_key in replacements and not (replacements[repl_key] == "TOP"):
+                replacements.set_top(self.stmt_idx, expr, self.irsb.addr, self.state.globals['cur_block_id'])
 
         return simp_result
 
@@ -749,19 +811,15 @@ class PropagatorState:
 class PropagatorVEXState(PropagatorState):
 
     def __init__(self, arch, replacements=None, concrete_states=None):
-        super().__init__(arch, replacements=replacements, concrete_states=concrete_states)
-        # this mapping is used to decide which exprs to treat as symbolic in future analysis
+        # the replacements of a VEX state all belong to the one node the state is for
+        super().__init__(arch, replacements=_NodeReplacements() if replacements is None else replacements,
+                         concrete_states=concrete_states)
 
     def __repr__(self):
         return "<PropagatorVEXState>"
 
     def copy(self):
-        new_replacements = defaultdict(dict)
-        for loc, vars_ in self._replacements.items():
-            new_replacements[loc] = vars_.copy()
-
-        return PropagatorVEXState(self.arch, replacements=new_replacements)
-        # return PropagatorVEXState(self.arch, replacements=self._replacements.copy())
+        return PropagatorVEXState(self.arch, replacements=self._replacements.copy())
 
     def merge(self, node, *all_states):
         #here we merge the input states and the input replacements
@@ -804,18 +862,14 @@ class PropagatorVEXState(PropagatorState):
 
 
             # merged_concrete_states = self._merge_concrete_states(other, node.block_id)
-        merged_replacements = defaultdict(dict)
-        for loc, vars_ in all_states[-1]._replacements.items():
-            merged_replacements[loc] = vars_.copy()
-        merge_occurred = False
-        for state in all_states[:-1]:
-            if state is not None:
-                merged_replacements, _ = self._merge_replacements(merged_replacements, state._replacements)
+        # The replacements of the incoming states are those of the predecessors' own nodes.  They are not
+        # carried into the merged state: Symbolizer._run_on_node starts every node from the replacements it
+        # has stored for that node and never reads the ones of its input state.
 
         if merged_concrete_state is None:
             print("Merged state is None")
 
-        return PropagatorVEXState(arch=self.arch, concrete_states=merged_concrete_states, replacements=merged_replacements), None
+        return PropagatorVEXState(arch=self.arch, concrete_states=merged_concrete_states), None
 
     def _merge_concrete_states(self, state0, state1):
         """
@@ -838,40 +892,15 @@ class PropagatorVEXState(PropagatorState):
         merged_stuff[0].globals['orig_state_copy'] = None
         return merged_stuff[0]
 
-    def add_replacement(self, codeloc, old, new):
-        if old not in self._replacements[codeloc]:
-            self._replacements[codeloc][old] = new
+    def add_replacement(self, stmt_idx, old, new):
+        key = (stmt_idx, old)
+        if key not in self._replacements:
+            self._replacements[key] = new
 
         ## If it is not the same as the previous replacement then it is not a constant and should not be replaced
-        elif self._replacements[codeloc][old].con.value != new.con.value:
+        elif self._replacements[key].con.value != new.con.value:
             import ipdb;ipdb.set_trace()
-            self._replacements[codeloc][old] = self.top(new.size())
-
-    def _merge_replacements(self, replacements_0, replacements_1):
-        merged_replacements = replacements_0
-        merge_occurred = False
-        for loc, vars_ in replacements_1.items():
-            if loc not in merged_replacements:
-                merged_replacements[loc] = vars_.copy()
-                merge_occurred = True
-            else:
-                for var, repl in vars_.items():
-                    if var not in merged_replacements[loc]:
-                        merged_replacements[loc][var] = repl
-                        merge_occurred = True
-                    else:
-                        if self.is_top_str(repl) and self.is_top_str(merged_replacements[loc][var]):
-                            continue
-                        elif self.is_top_str(repl) or self.is_top_str(merged_replacements[loc][var]):
-                            merged_replacements[loc][var] = "TOP"
-                            merge_occurred = True
-
-                        elif merged_replacements[loc][var].con.value != repl.con.value:
-                            t = "TOP"
-                            merged_replacements[loc][var] = t
-                            merge_occurred = True
-
-        return merged_replacements, merge_occurred
+            self._replacements[key] = self.top(new.size())
 
     def is_top_str(self, repl):
         if isinstance(repl, str) and repl == "TOP":
@@ -971,6 +1000,10 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         self.symbolic_expr_locations = {}
         self._engine_ail = None
         self._prev_input_states = { }
+        # the page digests in use, so that equal ones are one object (see _page_digest)
+        self._page_digests = { }
+        self.snapshot_comparisons = 0
+        self.snapshot_mismatches = 0
         self.project.simprocedures_to_remove = set()
         self._engine= PropagatorEmulatedEngine(project=self.project)
 
@@ -980,6 +1013,9 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         # we save the entry points of loop here, which will be used later
         self._analyze()
         self._initial_state = None
+        if _CHECK_SNAPSHOTS:
+            print("SNAPSHOT CHECK: %d comparisons, %d decided differently by the digests"
+                  % (self.snapshot_comparisons, self.snapshot_mismatches))
 
         for node in graph.nodes():
             ## end points which are not reachable are skippe from replacements collections
@@ -1000,10 +1036,9 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
 
         #Get all the symbolic locations
         for block_id, repls in self.replacements.items():
-            for codeloc, exprs_repls in repls.items():
-                for expr, repl in exprs_repls.items():
-                    if self.is_top_str(repl):
-                        self.symbolic_expr_locations[(codeloc, expr)] = "TOP"
+            for (stmt_idx, expr), repl in repls.items():
+                if self.is_top_str(repl):
+                    self.symbolic_expr_locations[(repls.locations[stmt_idx], expr)] = "TOP"
 
 
 
@@ -1220,6 +1255,19 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
     #     return successors_to_visit
 
     def _run_on_node(self, node, abstract_state):
+        try:
+            return self._run_on_node_inner(node, abstract_state)
+        finally:
+            # the node's input states are not written any more: keep only what a later visit compares
+            if not _KEEP_WHOLE_STATES:
+                for snapshot in self._prev_input_states.get(node.block_id, ()):
+                    if snapshot.digests is None:
+                        snapshot.digests = {name: self._plugin_digest(plugin)
+                                            for name, plugin in snapshot.plugins.items()}
+                        if not _CHECK_SNAPSHOTS:
+                            snapshot.plugins = None
+
+    def _run_on_node_inner(self, node, abstract_state):
         l.debug(node)
         print(node)
         # if str(node) == "<CFGENode 0x140061ee8 ()vm-vpc:5368833178 [2]>":
@@ -1250,7 +1298,8 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         else:
             changed = True
 
-        self._prev_input_states[node.block_id] = concrete_states
+        self._prev_input_states[node.block_id] = concrete_states if _KEEP_WHOLE_STATES \
+            else [_InputSnapshot(s) for s in concrete_states]
         l.debug("Changed: "+str(changed))
 
 
@@ -1908,7 +1957,10 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         # else:
         #     changed = True
 
-        self._states[block_key] = abstract_state
+        # All that is read back from here is the node's replacements; the state itself goes on to the
+        # successors and should not outlive them (it carries their input states).
+        self._states[block_key] = abstract_state if _KEEP_WHOLE_STATES \
+            else PropagatorVEXState(arch=self.project.arch, replacements=abstract_state._replacements)
 
         return True, abstract_state
 
@@ -1917,7 +1969,93 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         # else:
         #     return False, abstract_state
 
+    def _page_digest(self, page, page_addr):
+        """
+        What `changed_bytes` reads of a page, as two bit sets over the offsets it would look at: the bytes the
+        page has, and those of them whose memory object is TOP.  Two pages differ for the fixed-point test
+        exactly when their digests differ: a byte counts as changed when only one page has it, or when both
+        have it and only one of the two values is TOP (`_mo_cmp`).
+
+        The digest is remembered on the page.  To keep it true the page takes one more shared reference, so
+        that whoever writes to it next gets a copy.
+        """
+        digest = page.__dict__.get("_symbolizer_digest")
+        if digest is not None:
+            return digest
+        content = page.content
+        size = len(content)
+        sinkhole = page.sinkhole
+        present = bytearray(size)
+        tops = bytearray(size)
+        top_of = {}
+        if sinkhole is None:
+            offsets = page.stored_offset
+        elif PropagatorState.is_top(sinkhole.object):
+            offsets = range(size)
+        else:
+            # A value that fills the page and has no TOP in it: every byte it covers is present and none of
+            # them is TOP, without cutting the value into its bytes.  What is left to look at is what has
+            # been stored over it.
+            lo = max(sinkhole.base - page_addr, 0)
+            hi = min(sinkhole.base + sinkhole.length - page_addr, size)
+            if lo < hi:
+                present[lo:hi] = bytes([1]) * (hi - lo)
+            if content.dict_content is not None:
+                offsets = list(content.dict_content)
+            else:
+                offsets = range(size)
+        for off in offsets:
+            if off >= size:
+                continue
+            mo = content[off]
+            if mo is not None:
+                top = top_of.get(id(mo))
+                if top is None:
+                    top = top_of[id(mo)] = PropagatorState.is_top(mo.object)
+            elif sinkhole is not None and sinkhole.includes(page_addr + off):
+                top = PropagatorState.is_top(sinkhole.bytes_at(page_addr + off, 1))
+            else:
+                continue
+            present[off] = 1
+            if top:
+                tops[off] = 1
+        digest = (int.from_bytes(present, "little"), int.from_bytes(tops, "little"))
+        digest = self._page_digests.setdefault(digest, digest)
+        page._symbolizer_digest = digest
+        page.acquire_shared()
+        return digest
+
+    def _plugin_digest(self, plugin):
+        page_size = plugin.page_size
+        return {pageno: None if page is None else self._page_digest(page, pageno * page_size)
+                for pageno, page in plugin._pages.items()}
+
+    def _digests_differ(self, state, snapshot):
+        for name in _SNAPSHOT_PLUGINS:
+            now = self._plugin_digest(state.plugins[name])
+            before = snapshot.digests[name]
+            if now.keys() != before.keys():
+                return True
+            for pageno, digest in now.items():
+                other = before[pageno]
+                if digest is not other and digest != other:
+                    return True
+        return False
+
     def compare_concrete_states(self, conc_state0, conc_state1):
+        if not isinstance(conc_state1, _InputSnapshot) or conc_state1.digests is None:
+            return self._compare_storage(conc_state0, conc_state1)
+        changed = self._digests_differ(conc_state0, conc_state1)
+        if _CHECK_SNAPSHOTS:
+            reference = self._compare_storage(conc_state0, conc_state1)
+            self.snapshot_comparisons += 1
+            if reference != changed:
+                self.snapshot_mismatches += 1
+                print("SNAPSHOT MISMATCH: pages say changed=%s, digests say changed=%s" % (reference, changed))
+            return reference
+        return changed
+
+    def _compare_storage(self, conc_state0, conc_state1):
         changed = False
 
         # if len(conc_state1.concrete_states) == len(conc_state0.concrete_states) and len(conc_state1.concrete_states) == 1:
@@ -2040,30 +2178,6 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         #                     return True
         #
         # return False
-
-    def _merge_replacements(self, replacements_0, replacements_1):
-        merge_occurred = False
-        for loc, vars_ in replacements_1.items():
-            if loc not in replacements_0:
-                replacements_0[loc] = vars_.copy()
-                merge_occurred = True
-            else:
-                for var, repl in vars_.items():
-                    if var not in replacements_0[loc]:
-                        replacements_0[loc][var] = repl
-                        merge_occurred = True
-                    else:
-                        if self.is_top_str(repl) and self.is_top_str(replacements_0[loc][var]):
-                            continue
-                        elif self.is_top_str(repl) or self.is_top_str(replacements_0[loc][var]):
-                            replacements_0[loc][var] = "TOP"
-                            merge_occurred = True
-
-                        elif replacements_0[loc][var].con.value != repl.con.value:
-                            replacements_0[loc][var] = "TOP"
-                            merge_occurred = True
-
-        return merge_occurred
 
     def is_top_str(self, repl):
         if isinstance(repl, str) and repl == "TOP":
