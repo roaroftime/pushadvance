@@ -84,6 +84,7 @@ a VEX flag-helper call):
 
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
+| blaster_vmp | 223 | 82 | 19 | 0 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
 | just_if_themida | 19 | 11 | 1 | 0 |
@@ -307,6 +308,14 @@ visible, and does four things:
   computed for has been recovered. Liveness is flow-insensitive: a kept
   statement keeps every writer of what it reads, wherever that writer is.
   General-purpose registers are never touched.
+  When the copy that goes is an assignment to a register, the reads behind it
+  are reached by an earlier assignment of that register from then on — and
+  variable recovery, which has already run, gave each assignment its own
+  variable. The reads are handed the earlier assignment's variable; where no
+  single earlier assignment can take them, the copy stays. (Without this the
+  earlier assignment looked single-use, was folded into its other use, and
+  `blaster_vmp` computed its loop counter from a variable nothing assigned:
+  `v4 = v23 + 1`.)
 
 A slot qualifies only if it is private to the function: a local, strictly
 below every stack address that is used as a value anywhere in the function (an
@@ -588,6 +597,15 @@ removed as dead. `newstar_infect_vmp` now ends in `return v1;`, `v1` being the
 result of the last `FindNextFileW` — which is what the binary does: the
 source's `InfectExes` falls off its end without a `return`.
 
+Early exits out of loops are a different matter. `blaster_vmp` leaves two of
+its loops with `if (sock == -1) goto LABEL;`, `LABEL: return;` being the end of
+the function. Giving those jumps their own return block before structuring was
+tried and made things worse: the structurer took one of the new blocks for the
+loop's successor and nested the rest of the function — the next two loops —
+inside the first. They are replaced after structuring instead: a `goto` whose
+label stands in front of nothing but a `return` becomes that `return`, and the
+label goes when nothing jumps to it any more.
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
@@ -683,7 +701,11 @@ source's `InfectExes` falls off its end without a `return`.
   made its scratch slots untouchable, and protecting everything above the
   lowest escaped address kept the flag words the VM pushes onto the frame's
   overhead area while the frame is set up and torn down (`hunatcha_vmp` went
-  from 36 lines to 135).
+  from 36 lines to 135). That leaves the highest object handed out without an
+  end. It gets one where the function itself indexes into the next object
+  above it: in `blaster_vmp` the `sockaddr` for `connect(s, &sa, 16)` is the
+  highest object passed to a call, and the socket array, used as
+  `*(&v18 + 4 * i)` but never passed, starts exactly 16 bytes above it.
 * **Adjacent conversions were folded even when they are a mask**
   (`peephole_optimizations/remove_cascading_conversions.py`). Every
   `Conv(b->c, Conv(a->b, x))` became `x` (if `a == c`) or `Conv(a->c, x)`.
