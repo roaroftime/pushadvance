@@ -83,6 +83,29 @@ def test_loads_and_stores_of_slots_are_not_address_uses():
     assert lowest(b) is None and lowest(b, leaving_only=True) is None
 
 
+def test_bases_of_indexed_accesses():
+    from angr.analyses.decompiler.stack_temp_forwarding import indexed_stack_bases
+    from angr.analyses.decompiler.ail_simplifier import AILSimplifier
+
+    idx = BinaryOp(None, "Mul", [Register(None, None, 32, 64), c(4)], False, bits=64)
+    array_store = Store(None, BinaryOp(None, "Add", [idx, sb(-0x5c)], False, bits=64), c(1, 32), 4, "Iend_LE")
+    array_load = Assignment(None, Register(None, None, 16, 64),
+                            Load(None, BinaryOp(None, "Add", [sb(-0x58), idx], False, bits=64), 8, "Iend_LE"))
+    cookie = st(-0x8, BinaryOp(None, "Xor", [c(0x636F6F6B), sb(-0x4)], False, bits=64))
+    b = blk(st(-0x6c, c(2, 16), 2), array_store, array_load, cookie, call(sb(-0x6c), c(16)),
+            Assignment(None, Register(None, None, 24, 64), sb(-0x30)))
+    # only what an address is computed from counts: not a direct access, not a stored or assigned address
+    assert indexed_stack_bases(b) == {-0x5c, -0x58}
+    # the object passed to the call ends where the array begins
+    end = AILSimplifier._end_of_highest_escaped_object
+    assert end(b, {-0x6c}) == -0x5c
+    assert end(b, {-0x100, -0x6c}) == -0x5c
+    # nothing indexed above the highest object handed out: only what lies below it is protected
+    assert end(b, {-0x40}) == -0x40
+    assert end(blk(cookie, call(sb(-0x108))), {-0x108}) == -0x108
+    assert end(b, set()) is None
+
+
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

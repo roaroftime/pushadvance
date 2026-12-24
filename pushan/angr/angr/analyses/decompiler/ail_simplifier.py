@@ -1620,11 +1620,10 @@ class AILSimplifier(Analysis):
         # and that is where a VM pushes its scratch values while the frame is being set up and torn down.)
         from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
 
-        leaving = escaped_stack_offsets(
-            [self.blocks.get(old_block, old_block) for old_block in self.func_graph.nodes()], leaving_only=True
-        )
+        escape_blocks = [self.blocks.get(old_block, old_block) for old_block in self.func_graph.nodes()]
+        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True)
         lowest_escape = min(leaving) if leaving else None
-        highest_escape = max(leaving) if leaving else None
+        highest_escape = self._end_of_highest_escaped_object(escape_blocks, leaving)
         sign_bit = 1 << (self.project.arch.bits - 1)
 
         def_: Definition
@@ -1738,6 +1737,27 @@ class AILSimplifier(Analysis):
         return simplified
 
     @staticmethod
+    def _end_of_highest_escaped_object(blocks, leaving) -> Optional[int]:
+        """
+        Where the protection of stack objects that are handed to someone else ends (exclusive).
+
+        An object ends before the next address that is handed out, which settles all but the highest one.  That
+        one ends where the next object begins that the function itself indexes into -- a stack address used as
+        the base of a computed memory access -- if there is one above it; otherwise only what lies below it
+        is protected, as before.  (samples/blaster_vmp: the ``sockaddr`` for ``connect(s, &sa, 16)`` is the
+        highest object passed to a call, and the socket array, indexed but never passed, starts 16 bytes
+        above it.  Any stack address used as a value would be too generous a bound: the frame address that
+        the stack cookie is xor-ed with is one.)
+        """
+        if not leaving:
+            return None
+        from .stack_temp_forwarding import indexed_stack_bases  # pylint:disable=import-outside-toplevel
+
+        highest = max(leaving)
+        above = [o for o in indexed_stack_bases(blocks) if highest < o < 0]
+        return min(above) if above else highest
+
+    @staticmethod
     def _pure_stack_store_data(expr) -> bool:
         """Only arithmetic and direct stack reads; preserve calls, helpers and possible traps."""
         pending = [expr]
@@ -1807,12 +1827,12 @@ class AILSimplifier(Analysis):
         escaped = sorted(escape.addresses)
         from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
 
-        leaving = escaped_stack_offsets(
-            [self.blocks.get(old_block, old_block) for old_block in self.func_graph], leaving_only=True
-        )
+        escape_blocks = [self.blocks.get(old_block, old_block) for old_block in self.func_graph]
+        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True)
         if leaving:
             # what lies between two addresses that are handed to someone else may be read through the lower one
-            lowest_leaving, highest_leaving = min(leaving), max(leaving)
+            lowest_leaving = min(leaving)
+            highest_leaving = self._end_of_highest_escaped_object(escape_blocks, leaving)
             for key, (offset, size) in list(candidates.items()):
                 if lowest_leaving <= offset < highest_leaving:
                     del candidates[key]

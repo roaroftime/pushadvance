@@ -794,6 +794,29 @@ def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
 # class of its own, a call does that to every register that is not callee-saved, and where paths meet
 # only what holds on all of them survives.  A copy between two locations already in one class is removed.
 
+def indexed_stack_bases(blocks) -> Set[int]:
+    """
+    The stack offsets that serve as the base of a computed memory access somewhere in the given blocks:
+    ``*(&v18 + 4 * i)``.  Such an address is the start of an object of its own (an array, usually) even if
+    it is never handed to anyone.  Like `escaped_stack_offsets` this never gives up.
+    """
+    found: Set[int] = set()
+    for block in blocks:
+        for stmt in getattr(block, "statements", None) or ():
+            for node in _expressions(stmt):
+                addr = None
+                if isinstance(node, (Expr.Load, Stmt.Store)):
+                    addr = node.addr
+                if addr is None or isinstance(addr, Expr.StackBaseOffset):
+                    continue
+                for inner in _expressions(addr):
+                    if isinstance(inner, Expr.StackBaseOffset) and isinstance(inner.offset, int):
+                        offset = inner.offset
+                        bits = getattr(inner, "bits", None) or 64
+                        if offset >= 0 and offset >> (bits - 1) & 1:
+                            offset -= 1 << bits  # stored unsigned
+                        found.add(offset)
+    return found
 
 
 def callee_saved_register_ranges(arch, cc=None) -> List[Tuple[int, int]]:
