@@ -1,9 +1,7 @@
 # PUSHAN artifact release
 
-> **This is a fork** ([roaroftime/pushandvance](https://github.com/roaroftime/pushandvance)) that adds recovery of
-> source-level branch conditions on top of upstream's CFG recovery: a VMProtect-virtualized
-> `for (i = 0; i < 5; i++) k = k + 1;` now decompiles to that loop instead of a hundred lines of VM-stack
-> arithmetic. See [DEVIRT_NOTES.md](DEVIRT_NOTES.md) for what was added, how it is checked, and
+> **[pushandvance](https://github.com/roaroftime/pushandvance)** is an advanced version of Pushan.
+> See [DEVIRT_NOTES.md](DEVIRT_NOTES.md) for what was added, how it is checked, and
 > `tools/dev.sh` for a one-minute decompile-only test loop. Everything below is upstream's README.
 
 We maintain the upstream PUSHAN port in [angr/angr#7680](https://github.com/angr/angr/pull/7680), which we plan to merge into angr.
