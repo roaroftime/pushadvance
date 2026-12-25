@@ -100,6 +100,7 @@ a VEX flag-helper call):
 | loop_themida | 15 | 13 | 1 | 0 |
 | loop_ultra_vmp | 111 | 14 | 4 | 0 |
 | loop_vmp | 108 | 14 | 4 | 0 |
+| netsky1_ultra_vmp | 267 | 153 | 9 | 3 |
 | netsky1_vmp | 222 | 97 | 8 | 0 |
 | newstar_backdoor_themida | 72 | 70 | 1 | 0 |
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
@@ -169,7 +170,10 @@ reads"): it runs through in five and a half hours with a peak of 5.1 GB, and
 its 32 lines are the routine as it was written, loop, condition and strings.
 `newstar_infect_themida` takes 85 minutes and 3.0 GB, `newstar_backdoor_themida`
 two hours and ten minutes and 4.8 GB, `smt_no_solve_themida` three hours and
-twenty-five minutes and 3.9 GB.
+twenty-five minutes and 3.9 GB. `netsky1_ultra_vmp` is the largest that runs
+through here: an hour and 53 minutes with a peak of 6.7 GB, nearly all of it
+reached a quarter of an hour in, during CFG recovery (with a 6.2 GB cap it was
+killed in the first whole-CFG pass after it).
 The three CTF
 virtual machines in the table are not VMProtect or Themida at all — they are
 hand-written interpreters, and what is decompiled is the bytecode program they
@@ -1199,6 +1203,12 @@ down the file (`tools/watch_passes.py`).
   but takes five and a half hours, three of them in the symbolizer's last
   run.) `hunatcha_ultra_vmp` needs time instead: three hours were not
   enough for its symbolizer.
+* `netsky1_ultra_vmp` is the non-ultra build's program (153 lines against
+  97) except for one stretch: the exit test of its first loop is still thirty
+  lines of the VM's arithmetic in front of `OpenProcess`, two flag words among
+  them. The operands sit in VM stack slots at odd offsets (`stack_base-4802`,
+  four bytes) that overlap their neighbours, and nothing is carried through a
+  slot that a neighbouring store may have changed in part.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
   removed when they close a cycle.
