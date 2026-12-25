@@ -2253,21 +2253,56 @@ class AILSimplifier(Analysis):
         """
         Where the protection of stack objects that are handed to someone else ends (exclusive).
 
-        An object ends before the next address that is handed out, which settles all but the highest one.  That
-        one ends where the next object begins that the function itself indexes into -- a stack address used as
-        the base of a computed memory access -- if there is one above it; otherwise only what lies below it
-        is protected, as before.  (samples/blaster_vmp: the ``sockaddr`` for ``connect(s, &sa, 16)`` is the
-        highest object passed to a call, and the socket array, indexed but never passed, starts 16 bytes
-        above it.  Any stack address used as a value would be too generous a bound: the frame address that
-        the stack cookie is xor-ed with is one.)
+        An object ends before the next address that is handed out, which settles all but the highest one.  Of
+        that one, what is protected is the run of fields the function stores right above its address and does
+        not read back itself: ``sa.sin_family = AF_INET; sa.sin_port = ...; connect(s, &sa, 16)`` in
+        samples/blaster_vmp, where ``sa`` is the highest object passed to a call.  The run ends
+
+        * at the next object the function indexes into (a stack address used as the base of a computed
+          access): the socket array of that sample starts 16 bytes above ``sa``;
+        * at the first slot the function reads directly: a field that only a callee looks at is not read here,
+          a slot of the VM is;
+        * if the object's first field is not stored at all, right there; and after a gap of more than
+          FIELD_GAP bytes without a store.  A struct has fields nobody sets
+          (``STARTUPINFO`` between ``cb`` and ``dwFlags``), but in samples/huffman_vmp the highest object
+          handed out is an array at -1032, the next indexed base is at -56, and in between, from -256 up, lies
+          the scratch area of the VM with 592 stores -- flag words and copies that all had to stay (1,682 lines
+          for 125).
+
+        Any stack address used as a value would be too generous a bound in the first place: the frame address
+        that the stack cookie is xor-ed with is one.
         """
         if not leaving:
             return None
-        from .stack_temp_forwarding import indexed_stack_bases  # pylint:disable=import-outside-toplevel
+        from .stack_temp_forwarding import indexed_stack_bases, _expressions  # pylint:disable=import-outside-toplevel
 
         highest = max(leaving)
         above = [o for o in indexed_stack_bases(blocks) if highest < o < 0]
-        return min(above) if above else highest
+        limit = min(above) if above else 0
+
+        stores = set()
+        read_bytes = set()
+        for block in blocks:
+            for stmt in getattr(block, "statements", ()):
+                if isinstance(stmt, Store) and isinstance(stmt.addr, StackBaseOffset) and isinstance(stmt.size, int):
+                    if highest <= stmt.addr.offset < limit:
+                        stores.add((stmt.addr.offset, stmt.size))
+                for node in _expressions(stmt):
+                    if isinstance(node, Load) and isinstance(node.addr, StackBaseOffset)                             and isinstance(node.size, int) and highest <= node.addr.offset < limit:
+                        read_bytes.update(range(node.addr.offset, node.addr.offset + node.size))
+
+        end = highest
+        for offset, size in sorted(stores):
+            # the run starts with the object's first field; further up a stretch nobody stores is a hole in
+            # the struct (what follows the object at some distance is the frame's own overhead: the cookie)
+            if offset - end > (AILSimplifier.FIELD_GAP if end > highest else 8):
+                break
+            if any(byte in read_bytes for byte in range(offset, offset + size)):
+                break
+            end = max(end, offset + size)
+        return min(end, limit)
+
+    FIELD_GAP = 64  # bytes between two fields of one struct that nobody stores
 
     @staticmethod
     def _pure_stack_store_data(expr) -> bool:

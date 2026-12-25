@@ -97,14 +97,42 @@ def test_bases_of_indexed_accesses():
             Assignment(None, Register(None, None, 24, 64), sb(-0x30)))
     # only what an address is computed from counts: not a direct access, not a stored or assigned address
     assert indexed_stack_bases(b) == {-0x5c, -0x58}
-    # the object passed to the call ends where the array begins
+    # of the object passed to the call, the field that is stored is protected ...
     end = AILSimplifier._end_of_highest_escaped_object
-    assert end(b, {-0x6c}) == -0x5c
-    assert end(b, {-0x100, -0x6c}) == -0x5c
-    # nothing indexed above the highest object handed out: only what lies below it is protected
+    assert end(b, {-0x6c}) == -0x6a
+    assert end(b, {-0x100, -0x6c}) == -0x6a
+    # ... and the fields after it, never past where the array begins
+    fields = blk(st(-0x6c, c(2, 16), 2), st(-0x6a, c(0x4d2, 16), 2), st(-0x68, c(0, 32), 4), st(-0x5c, c(7, 32), 4),
+                 array_store, call(sb(-0x6c), c(16)))
+    assert end(fields, {-0x6c}) == -0x64
+    assert end(blk(st(-0x6c, c(2, 16), 2), st(-0x6a, c(0x4d2, 16), 2), call(sb(-0x6c), c(16))), {-0x6c}) == -0x68
+    # nothing stored above the highest object handed out: only what lies below it is protected
     assert end(b, {-0x40}) == -0x40
     assert end(blk(cookie, call(sb(-0x108))), {-0x108}) == -0x108
     assert end(b, set()) is None
+
+
+def test_the_highest_object_handed_out_is_not_everything_above_it():
+    """
+    samples/huffman_vmp: two arrays are passed to calls, the higher one at -1032; the next address the function
+    indexes into is at -56, and from -256 up lies the scratch area of the VM.  Taking the object to reach up to
+    -56 made 592 scratch stores untouchable.
+    """
+    from angr.analyses.decompiler.ail_simplifier import AILSimplifier
+    end = AILSimplifier._end_of_highest_escaped_object
+
+    idx = BinaryOp(None, "Mul", [Register(None, None, 32, 64), c(4)], False, bits=64)
+    indexed = Store(None, BinaryOp(None, "Add", [idx, sb(-56)], False, bits=64), c(1, 32), 4, "Iend_LE")
+    scratch = [st(off, c(0x202, 32), 4) for off in range(-256, -180, 4)]
+    b = blk(*scratch, indexed, call(sb(-2056), c(0x400)), call(sb(-1032), c(0x400)))
+    assert end(b, {-2056, -1032}) == -1032
+    # a struct has fields nobody sets: STARTUPINFO between cb and dwFlags (44 bytes)
+    si = blk(st(-0x2cc, c(68, 32), 4), st(-0x2cc + 0x2c, c(257, 32), 4), st(-0x2cc + 0x30, c(0, 16), 2),
+             indexed, call(sb(-0x2cc)))
+    assert end(si, {-0x2cc}) == -0x2cc + 0x32
+    # a slot the function reads back itself is not a field only the callee looks at
+    read_back = Assignment(None, Register(None, None, 16, 64), Load(None, sb(-0x2cc + 0x2c), 4, "Iend_LE"))
+    assert end(blk(*si[0].statements, read_back), {-0x2cc}) == -0x2cc + 4
 
 
 def test_flag_words_are_not_addresses():

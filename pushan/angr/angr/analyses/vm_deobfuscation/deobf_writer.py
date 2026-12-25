@@ -333,7 +333,7 @@ class _Writer:
         for got, want in zip(parsed.args or (), proto.args or ()):
             if _type_bits(got, arch) != _type_bits(want, arch):
                 return False
-        return _type_bits(parsed.returnty, arch) == _type_bits(proto.returnty, arch)
+        return _return_bits(parsed.returnty, arch) == _return_bits(proto.returnty, arch)
 
     def _shallow_decl(self, proto):
         """Render a prototype with every struct/union left opaque."""
@@ -345,7 +345,11 @@ class _Writer:
     def _shallow_type(self, ty):
         from angr import sim_type  # pylint:disable=import-outside-toplevel
 
-        if ty is None or isinstance(ty, sim_type.SimTypeBottom):
+        if ty is None or isinstance(ty, (sim_type.SimTypeBottom, sim_type.SimTypeTop)):
+            # "any type" has no spelling in C.  it only ever stands behind a pointer here (a sample that says
+            # ``SimTypePointer(SimTypeTop(label="heap_t*"))`` for an opaque handle), and ``void *`` is the
+            # same call shape; without this the whole prototype was stored as null, and a dump of a function
+            # with such callees could not be decompiled again (samples/huffman_vmp)
             return "void"
         if isinstance(ty, sim_type.TypeRef):
             return self._shallow_type(ty.type)
@@ -575,6 +579,15 @@ def _type_bits(ty, arch):
             return ty.size
         except Exception:  # pylint:disable=broad-except
             return None
+
+
+def _return_bits(ty, arch):
+    """Size of a return type in bits; "returns nothing" is None however it is said (None, void)."""
+    from angr import sim_type  # pylint:disable=import-outside-toplevel
+
+    if ty is None or isinstance(ty, sim_type.SimTypeBottom):
+        return None
+    return _type_bits(ty, arch)
 
 
 def _encode_decompiler_kwargs(kwargs):

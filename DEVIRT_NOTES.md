@@ -89,8 +89,9 @@ a VEX flag-helper call):
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
 | blaster_vmp | 223 | 88 | 19 | 0 |
-| cairuh_vmp | 421 | 199 | 28 | 4 |
+| cairuh_vmp | 421 | 165 | 28 | 3 |
 | hunatcha_themida | 38 | 32 | 2 | 0 |
+| huffman_vmp | 440 | 126 | 18 | 0 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
 | just_if_themida | 19 | 11 | 1 | 0 |
@@ -119,10 +120,15 @@ a VEX flag-helper call):
 twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
 structures, which upstream's output had dropped. Two of the flag-helper lines
 that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
-the frontier list). `cairuh_vmp` needs 3.3 GB and an hour; its four are the
+the frontier list). `cairuh_vmp` needs 3.3 GB and an hour; its three are
 flags the VM saves and restores around the native calls it leaves the VM
 for (`rand`, `strcat`), stored into the context it rebuilds on the way back
-in, and that context is not recognised as dead yet. Its byte comparisons
+in, where part of that context is not recognised as dead yet. `huffman_vmp`
+(37 minutes, 2.0 GB) is the tree builder as written — `memcpy`/`memset` of
+the two tables, the loop that puts every used symbol on the heap,
+`while (h->n > 1) { a = _heap_remove(h); b = _heap_remove(h); freq[n] =
+freq[a] + freq[b]; … }` — with the address arithmetic of its last third still
+spelled out step by step. The byte comparisons of `cairuh_vmp`
 read as in the source,
 
 ```c
@@ -831,10 +837,21 @@ call is given; each of the rules above, removed in turn, is caught.
   lowest escaped address kept the flag words the VM pushes onto the frame's
   overhead area while the frame is set up and torn down (`hunatcha_vmp` went
   from 36 lines to 135). That leaves the highest object handed out without an
-  end. It gets one where the function itself indexes into the next object
-  above it: in `blaster_vmp` the `sockaddr` for `connect(s, &sa, 16)` is the
-  highest object passed to a call, and the socket array, used as
-  `*(&v18 + 4 * i)` but never passed, starts exactly 16 bytes above it.
+  end. Of that one, the run of fields the function stores right above its
+  address and does not read back is protected: in `blaster_vmp` the
+  `sockaddr` for `connect(s, &sa, 16)` is the highest object passed to a
+  call. The run ends at the next object the function indexes into (the socket
+  array of that sample, used as `*(&v18 + 4 * i)` but never passed, starts 16
+  bytes above `sa`), at the first slot the function reads directly, and after
+  64 bytes without a store (a struct has fields nobody sets; `STARTUPINFO`
+  has 44 such bytes between `cb` and `dwFlags`). The first version of this
+  took the object to reach all the way to the next indexed address, and
+  `huffman_vmp`, the first sample to put that to the test, came out at 1,682
+  lines: its highest object handed out is an array at -1032, the next indexed
+  address is at -56, and from -256 up lies the scratch area of the VM, 592
+  stores that all had to stay. Found by bisecting the fork's own commits on
+  that sample's dump; before the commit the dump gave 125 lines, with the
+  rule as it is now 126 (upstream: 440).
   One thing that looked like an address leaving was not one: Themida saves
   the flags in its context, at a static address, and the flags of
   `add esp, 8` are computed from the stack pointer. Counted as a stack
@@ -1066,6 +1083,18 @@ call is given; each of the rules above, removed in turn, is caught.
   store has its use or is really dead. With it the full run of that sample
   gives the VMProtect build's output, locals and all; `loop_themida` comes out
   unchanged, and the run times are the same (2 h 9 min and 15 min).
+* **A dump whose prototypes could not be written could not be decompiled again**
+  (`analyses/vm_deobfuscation/deobf_writer.py`). The dump stores every
+  callee's prototype as a C declaration and checks that it parses back to the
+  same shape. `SimTypePointer(SimTypeTop(label="heap_t*"))`, an opaque handle
+  as `huffman_vmp` declares it, has no spelling in C, and "returns nothing"
+  given as `None` did not compare equal to the parsed `void`; such prototypes
+  were stored as null. Reloaded, the function had no prototype, its calling
+  convention was analysed, and that lifts blocks which only exist in the dump.
+  A pointer to "any type" is written as `void *` now and the two ways of
+  saying `void` compare equal. (The reference of `huffman_vmp` comes from a
+  replay of its dump with the four declarations filled in by hand; the
+  pipeline prints the return type as `TOP *` where the replay has `void*`.)
 * **A store through a pointer was deleted when nothing was seen to read it**
   (`analyses/decompiler/ail_simplifier.py`). `timeout.tv_sec = 0;
   timeout.tv_usec = 0; FD_SET(s, &writefds); select(0, NULL, &writefds, NULL,
