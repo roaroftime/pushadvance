@@ -37,7 +37,7 @@ for d in ${PUSHAN_DEV_AILMENT:-statement.py}; do
 done
 
 TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist test_eager_eval_const
-       test_block_eval test_symbolizer_snapshots test_rda_vex_registers test_dead_definition_cycles test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
+       test_block_eval test_symbolizer_snapshots test_rda_vex_registers test_rda_cookie_check test_dead_definition_cycles test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
        test_static_store_load_forwarding test_bitwise_canonicalization
        test_equality_with_offset test_propagator_logical_or test_call_defines_pointed_variable
        test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie

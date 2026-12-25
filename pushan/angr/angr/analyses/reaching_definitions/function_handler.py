@@ -381,7 +381,7 @@ class FunctionHandler:
 
         # a call expression does not overwrite or redefine any local registers
         if data.redefine_locals:
-            if data.cc is not None:
+            if data.cc is not None and not self._callee_changes_no_register(state, data):
                 for reg in self.caller_saved_regs_as_atoms(state, data.cc):
                     if not data.has_clobbered(reg):
                         data.depends(reg)
@@ -461,6 +461,22 @@ class FunctionHandler:
         )
         # move the current codeloc back to the callsite
         state.move_codelocs(data.callsite_codeloc)
+
+    @staticmethod
+    def _callee_changes_no_register(state: "ReachingDefinitionsState", data: FunctionCallData) -> bool:
+        """
+        ``__security_check_cookie`` compares ecx with the cookie and returns.  It changes no register, and the
+        compiler counts on that: the ``xor eax, eax`` of a ``return 0`` comes before the check.  Treated as an
+        ordinary call the check redefines eax, the ``xor`` has no use, and a dead assignment elimination removes
+        the return value.  The samples hook the check with a stub that is displayed under that name.
+        """
+        if data.address is None:
+            return False
+        project = state.analysis.project
+        if not project.is_hooked(data.address):
+            return False
+        name = getattr(project.hooked_by(data.address), "display_name", None)
+        return isinstance(name, str) and name.lstrip("_").lower() == "security_check_cookie"
 
     def handle_generic_function(self, state: "ReachingDefinitionsState", data: FunctionCallData):
         assert data.cc is not None

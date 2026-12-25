@@ -21,5 +21,5 @@ int VM_1()
             break;
         SetFileAttributesW(&v3, 128);
     }
-    return v8;
+    return 0;
 }

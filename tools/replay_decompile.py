@@ -12,10 +12,11 @@ a change to a decompiler pass can be tried on real samples quickly.
 
 The binary and its ``main_opts`` (e.g. a base address) are taken from the
 ``angr.Project("./...")`` line of the sample's ``script.py`` unless ``--binary``
-is given.  The script's hooks are not installed, so the prototype of a hooked
-library call can differ from a full run (the Themida samples show ``scanf``
-with one argument instead of two); the recovered structure and conditions are
-the same.  Run it with the image's pushan interpreter (see tools/dev.sh, which
+is given.  Of the script's hooks only the one of the stack cookie check is
+installed (the decompiler removes calls to it, and knows it by the name the
+hook is displayed under), so the prototype of a hooked library call can differ
+from a full run (the Themida samples show ``scanf`` with one argument instead
+of two); the recovered structure and conditions are the same.  Run it with the image's pushan interpreter (see tools/dev.sh, which
 also mounts the edited sources).
 """
 import argparse
@@ -73,6 +74,25 @@ def _project_args_from_script(sample_dir: str):
     return m.group(1), main_opts, cc.group(1) if cc else None
 
 
+def _cookie_check_hooks(sample_dir: str):
+    """The addresses the sample's script.py hooks as the stack cookie check (uncommented
+    ``proj.hook(0x..., ...`` whose stub is displayed as ``security_check_cookie``)."""
+    with open(os.path.join(sample_dir, "script.py"), "r", encoding="utf-8") as fp:
+        text = fp.read()
+    found = re.findall(r'^proj\.hook\(\s*(0x[0-9a-fA-F]+|[A-Za-z_]\w*)\s*,[^\n]*\n?[^\n#]*'
+                       r'display_name="_*security_check_cookie"', text, re.MULTILINE)
+    addrs = []
+    for addr in found:
+        if not addr.startswith("0x"):
+            # a name the script gave the address
+            m = re.search(r"^%s\s*=\s*(0x[0-9a-fA-F]+)" % re.escape(addr), text, re.MULTILINE)
+            if m is None:
+                continue
+            addr = m.group(1)
+        addrs.append(int(addr, 16))
+    return addrs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("sample_dir")
@@ -101,6 +121,10 @@ def main() -> int:
     cc = getattr(angr.calling_conventions, cc_name, None) if cc_name else None
     if cc is not None:
         proj.factory._default_cc = cc  # as the sample script does
+
+    for addr in _cookie_check_hooks(sample_dir):
+        proj.hook(addr, angr.SIM_PROCEDURES["stubs"]["Nop"](project=proj, prototype="void x(int a)",
+                                                            display_name="security_check_cookie"), replace=True)
 
     t0 = time.time()
     func, kwargs = load_decompilation_input(proj, dump)

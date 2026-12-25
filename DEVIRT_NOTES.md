@@ -19,9 +19,10 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
 | newstar_backdoor_vmp (real malware, 32-bit) | VMProtect | 46 lines, ~900-char condition, `sockaddr` and `STARTUPINFO` initialisation missing | `sa` and `si` fields assigned as in the source (`v12 = 2; v13 = htons(1234); … v2 = 68; v5 = 257; …`), `if (!strcmp(…))` |
 | smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 /= 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
-| newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 35 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … }` |
-| newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 35 lines as the non-ultra build |
+| newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 25 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … } return 0;` |
+| newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
+| newstar_infect_themida (real malware, 32-bit) | Themida | 35 lines, both conditions flag-helper expressions, `v8 = security_check_cookie(…); return v8;` | 26 lines, `if (v4 == -1) return 1;`, `while (true) { CopyFileW(…); v5 = FindNextFileW(g, &v0); if (!v5) break; … } return 0;` |
 | hunatcha_themida (real malware, 32-bit) | Themida | 38 lines, loop test and `if` are flag-helper expressions, strings are bare addresses | 32 lines, `for (v2 = 0; table[v2]; v2 += 1) { …; if (v6) {…} }`, `strcat(&v1, "\\updater.exe")` |
 
 Each matches the original source (`if (input == 5) … else …`,
@@ -100,7 +101,8 @@ a VEX flag-helper call):
 | netsky1_vmp | 222 | 97 | 8 | 0 |
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
-| newstar_infect_ultra_vmp | 81 | 27 | 7 | 0 |
+| newstar_infect_themida | 35 | 26 | 2 | 0 |
+| newstar_infect_ultra_vmp | 81 | 25 | 7 | 0 |
 | newstar_infect_vmp | 82 | 25 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
 | simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
@@ -161,6 +163,7 @@ and its output is the same program as the non-ultra build's.
 the symbolizer (see "The symbolizer remembered far more per node than it
 reads"): it runs through in five and a half hours with a peak of 5.1 GB, and
 its 32 lines are the routine as it was written, loop, condition and strings.
+`newstar_infect_themida` takes 85 minutes and 3.0 GB.
 The three CTF
 virtual machines in the table are not VMProtect or Themida at all — they are
 hand-written interpreters, and what is decompiled is the bytecode program they
@@ -640,12 +643,30 @@ v15 = security_check_cookie(3141592654);
 return v15;
 ```
 
-The call itself is never virtualised, so it is simply deleted right after call
-sites are made. The value `eax` had before it reaches the `return` by the
-ordinary route, and the store of the cookie, which nothing reads any more, is
-removed as dead. `newstar_infect_vmp` now ends in `return v1;`, `v1` being the
-result of the last `FindNextFileW` — which is what the binary does: the
-source's `InfectExes` falls off its end without a `return`.
+The call itself is never virtualised, so it is simply deleted. The value `eax`
+had before it reaches the `return` by the ordinary route, and the store of the
+cookie, which nothing reads any more, is removed as dead.
+
+That was not enough for `return 0;`. The `xor eax, eax` sits *in front of* the
+check, and to everything that looked at the call the check was an ordinary
+function that returns something in `eax`, so the zero was dead twice over:
+
+* in the VM front end, whose reaching definitions let every call redefine the
+  caller-saved registers (`analyses/reaching_definitions/function_handler.py`)
+  — its dead-assignment elimination removed the `PUT(eax)`. A callee hooked
+  under the name of the check changes no register now;
+* in the decompiler, where a call statement fresh from the lifter says
+  `ret: eax` until call sites are made, and the first function-level
+  simplification runs before that. The check is deleted before anything is
+  simplified, and since the callee is only an address at that point, a check
+  the sample has hooked is recognised by the name its hook is displayed
+  under.
+
+With the zero gone the function returned whatever `eax` held before:
+`newstar_infect_vmp` ended in `return v1;`, the result of the last
+`FindNextFileW` (which happens to be 0 there), and `newstar_infect_themida` in
+the scratch value of the last VM handler. Both end in `return 0;` now, as the
+source does.
 
 Early exits out of loops are a different matter. `blaster_vmp` leaves two of
 its loops with `if (sock == -1) goto LABEL;`, `LABEL: return;` being the end of
@@ -913,6 +934,18 @@ label goes when nothing jumps to it any more.
   stores dx — so the block evaluator now reads a register back from the
   pieces that were assigned (the differential fuzzer writes bytes and words
   of registers too, since).
+* **Values that only feed one another were never removed**
+  (`analyses/decompiler/ail_simplifier.py`). Dead-assignment removal deletes
+  a definition without uses, and the next round what only that one used: a
+  chain goes link by link, a ring never. Themida keeps a running value in its
+  context and folds something into it after every handler —
+  `g = g + junk; eax = g ^ junk; g = eax + junk; …` — and each of those has a
+  use, the next one. Now a statement is needed if something that has to stay
+  uses what it defines (a call, a jump, a return, a store that may not go),
+  or if a needed statement does; the rest goes, rings included. In
+  `newstar_infect_themida` the ring was most of the 171 lines, and it was held by
+  one thread: the junk in `eax` reached the `return` (see `stack_cookie.py`
+  above). With both, the sample is 26 lines.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual

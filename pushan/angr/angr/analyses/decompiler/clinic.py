@@ -252,6 +252,14 @@ class Clinic(Analysis):
         if self.function.prototype is None or not isinstance(self.function.prototype.returnty, SimTypeBottom):
             ail_graph = self._make_returns(ail_graph)
 
+        # the stack cookie check in front of every ret is not part of what the function does.  it goes before
+        # anything is simplified: as lifted, the call says it returns in eax, and the ``xor eax, eax`` of a
+        # ``return 0`` in front of it would be removed as dead
+        try:
+            remove_cookie_checks(ail_graph, self.kb.functions, self.project)
+        except Exception:  # pylint:disable=broad-except
+            l.warning("Removing stack cookie checks failed; continuing without it.", exc_info=True)
+
         # full-function constant-only propagation
         self._update_progress(33.0, text="Constant propagation")
         self._simplify_function(
@@ -310,9 +318,9 @@ class Clinic(Analysis):
         self._update_progress(50.0, text="Making callsites")
         _, stackarg_offsets = self._make_callsites(ail_graph, stack_pointer_tracker=spt)
 
-        # the stack cookie check in front of every ret is not part of what the function does
+        # (again, for a check that only has a name now that call sites are made)
         try:
-            remove_cookie_checks(ail_graph, self.kb.functions)
+            remove_cookie_checks(ail_graph, self.kb.functions, self.project)
         except Exception:  # pylint:disable=broad-except
             l.warning("Removing stack cookie checks failed; continuing without it.", exc_info=True)
 

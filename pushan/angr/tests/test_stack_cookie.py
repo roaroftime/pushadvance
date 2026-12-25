@@ -104,6 +104,43 @@ def test_other_calls_stay():
     assert remove_cookie_checks(graph_of(b), None) == 1 and b.statements[0].target.value == 0x401000
 
 
+class _Hook:
+    def __init__(self, display_name):
+        self.display_name = display_name
+
+
+class _Project:
+    """Stands in for a project whose script hooked some addresses."""
+
+    def __init__(self, hooks):
+        self._hooks = hooks
+
+    def is_hooked(self, addr):
+        return addr in self._hooks
+
+    def hooked_by(self, addr):
+        return _Hook(self._hooks[addr])
+
+
+def test_a_hooked_check_is_known_by_the_name_of_its_hook():
+    """
+    Before call sites are made the callee is an address and nothing else.  The check has to go that early --
+    the lifted call says it returns in eax, and the ``xor eax, eax`` in front of it would be removed as dead --
+    so a check the sample hooked is recognised by what the hook is displayed as.
+    """
+    project = _Project({0x52116d: "security_check_cookie", 0x75d03bd0: "SetFileAttributesW"})
+    zero = Assignment(None, reg(), c(0, 32))
+    stmts = [zero, call(0x52116d, ret=reg()), call(0x75d03bd0), Return(None, [reg()])]
+    g = graph_of(Block(0x1000, 1, statements=list(stmts)))
+    assert remove_cookie_checks(g, None) == 0                    # an address says nothing by itself
+    assert remove_cookie_checks(g, None, project) == 1
+    (b,) = g.nodes()
+    assert b.statements == [stmts[0], stmts[2], stmts[3]]
+    # a hook under another name stays, and so does a call nobody hooked
+    assert remove_cookie_checks(g, _Functions({}), project) == 0 and len(b.statements) == 3
+    assert remove_cookie_checks(graph_of(Block(0x1000, 1, statements=[call(0x999999)])), None, project) == 0
+
+
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
