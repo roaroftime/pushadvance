@@ -1826,6 +1826,7 @@ class AILSimplifier(Analysis):
         if not hammocks:
             return
         by_key = {(b.addr, b.idx): b for b in self.func_graph.nodes() if isinstance(b, Block)}
+        collapsed = []
         for head_key, target_key, gone_keys in hammocks:
             head, target = by_key.get(head_key), by_key.get(target_key)
             gone = [by_key.get(k) for k in gone_keys]
@@ -1841,6 +1842,48 @@ class AILSimplifier(Analysis):
                 if succ is not target:
                     self.func_graph.remove_edge(head, succ)
             self.func_graph.add_edge(head, target)
+            collapsed.append(head_key)
+
+        # what is left of a branch is a head that jumps to the one block that follows it.  make one block of
+        # them: the passes that carry a value from a store to its use look no further than the block
+        for head_key in collapsed:
+            for _ in range(len(by_key) + 1):
+                head = next((b for b in self.func_graph.nodes()
+                             if isinstance(b, Block) and (b.addr, b.idx) == head_key), None)
+                if head is None or not self._merge_with_only_successor(head):
+                    break
+
+    def _merge_with_only_successor(self, block: Block) -> bool:
+        """
+        Join `block` and the block after it if neither can be reached or left in any other way.  The joined block
+        keeps the address of the first.
+        """
+        graph = self.func_graph
+        succs = list(graph.successors(block))
+        if len(succs) != 1:
+            return False
+        nxt = succs[0]
+        if nxt is block or not isinstance(nxt, Block) or graph.in_degree(nxt) != 1:
+            return False
+        if not block.statements or not isinstance(block.statements[-1], Jump):
+            # a block that ends in a call has to end there: call sites are made from the last statement of a
+            # block (samples/just_if_dolphin_themida lost the arguments of scanf and printf)
+            return False
+        first = block.statements[:-1]
+        second = list(nxt.statements)
+        while second and isinstance(second[0], Label):
+            second.pop(0)
+        merged = block.copy(statements=first + second)
+        preds = [(pred, data) for pred, _, data in graph.in_edges(block, data=True)]
+        outs = [(succ, data) for _, succ, data in graph.out_edges(nxt, data=True)]
+        graph.remove_node(block)
+        graph.remove_node(nxt)
+        graph.add_node(merged)
+        for pred, data in preds:
+            graph.add_edge(merged if pred is block or pred is nxt else pred, merged, **data)
+        for succ, data in outs:
+            graph.add_edge(merged, merged if succ is block or succ is nxt else succ, **data)
+        return True
 
     def _tmp_users(self, blocks) -> Dict[Tuple, Set[Tuple]]:
         """

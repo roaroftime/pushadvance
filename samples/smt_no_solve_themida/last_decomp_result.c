@@ -1,6 +1,6 @@
 int VM_1()
 {
-    unsigned long v0;  // [bp-0x11a0], Other Possible Types: void*, unsigned long long
+    unsigned long v0;  // [bp-0x11a0]
     void* v1;  // [bp-0x28]
     unsigned long v2;  // [bp-0x20], Other Possible Types: char
 
@@ -9,13 +9,8 @@ int VM_1()
     scanf("%llu", &v2);
     for (; v2; v2 /= 10)
     {
-        v0 = v1 * 32;
-        v0 += v1;
-        v0 += v2 % 10;
-        v1 = v0;
-        v0 >>= 3;
-        v0 = v1 ^ v0;
-        v1 = v0;
+        v0 = v1 * 32 + v1 + v2 % 10;
+        v1 = v0 ^ v0 >> 3;
     }
     if (v1 != 226292709949525)
         printf("Wrong!");

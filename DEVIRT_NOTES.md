@@ -19,7 +19,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
 | newstar_backdoor_vmp (real malware, 32-bit) | VMProtect | 46 lines, ~900-char condition, `sockaddr` and `STARTUPINFO` initialisation missing | `sa` and `si` fields assigned as in the source (`v12 = 2; v13 = htons(1234); … v2 = 68; v5 = 257; …`), `if (!strcmp(…))` |
 | smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 /= 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
-| smt_no_solve_themida | Themida | 40 lines; the loop test and the final comparison are flag-helper expressions, the hash goes through a global | 25 lines, `for (; v2; v2 /= 10) { v0 = v1 * 32; v0 += v1; v0 += v2 % 10; v1 = v0; v0 >>= 3; v0 = v1 ^ v0; v1 = v0; }`, `if (v1 != 226292709949525)` |
+| smt_no_solve_themida | Themida | 40 lines; the loop test and the final comparison are flag-helper expressions, the hash goes through a global | 20 lines, `for (; v2; v2 /= 10) { v0 = v1 * 32 + v1 + v2 % 10; v1 = v0 ^ v0 >> 3; }`, `if (v1 != 226292709949525)` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 25 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … } return 0;` |
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
@@ -109,7 +109,7 @@ a VEX flag-helper call):
 | newstar_infect_vmp | 82 | 25 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
 | simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
-| smt_no_solve_themida | 40 | 25 | 2 | 0 |
+| smt_no_solve_themida | 40 | 20 | 2 | 0 |
 | smt_no_solve_ultra_vmp | 144 | 21 | 4 | 0 |
 | smt_no_solve_vmp | 133 | 21 | 4 | 0 |
 | uoftctf_2025-highlyoptimized | 166 | 164 | 0 | 0 |
@@ -1022,6 +1022,14 @@ call is given; each of the rules above, removed in turn, is caught.
   further up — the trace had put the program's `rax = [sp-32]` on both sides
   of one junk branch, once directly and once as `rax = r13` after
   `r13 = [sp-32]`. No loop and no exit is ever decided this way.
+
+  What is left of such a branch is a head that jumps to the one block after
+  it, and the two are joined (never past a block that ends in a call: call
+  sites are made from the last statement of a block). The loop body of that
+  sample was a chain of fourteen blocks, and a value stored in one block was
+  not carried to its use in the next:
+  `v0 = v1 * 32; v0 += v1; v0 += v2 % 10; v1 = v0; v0 >>= 3; v0 = v1 ^ v0; v1 = v0;`
+  is `v0 = v1 * 32 + v1 + v2 % 10; v1 = v0 ^ v0 >> 3;` once it is one block.
 
   With these the simplifier also converges sooner: `smt_no_solve_ultra_vmp`
   is down to 125 statements after five rounds instead of 1,096.

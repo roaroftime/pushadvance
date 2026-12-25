@@ -391,9 +391,42 @@ def test_the_arms_are_taken_out_of_the_graph():
     simplifier = simplifier_for(graph)
     simplifier._hammocks_to_collapse = [((H, None), (M, None), [(A, None), (B, None)])]
     simplifier._collapse_dead_hammocks()
-    assert set(graph.nodes()) == {nodes[H], nodes[M], nodes[0x5000]}
-    assert set(graph.edges()) == {(nodes[H], nodes[M]), (nodes[0x5000], nodes[H])}
+    # ... and what is left, a head that jumps to the one block after it, is one block
+    assert len(graph.nodes()) == 2 and nodes[0x5000] in graph
+    merged = next(b for b in graph.nodes() if b is not nodes[0x5000])
+    assert merged.addr == H and [type(st).__name__ for st in merged.statements] == ["Assignment", "Call"]
+    assert set(graph.edges()) == {(nodes[0x5000], merged)}
     assert simplifier._hammocks_to_collapse == []
+    # a block that ends in a call is not extended: call sites are made from the last statement of a block
+    blocks = {
+        H: [Assignment(None, reg(20), c(7)), Jump(None, c(M))],
+        M: [Call(None, c(0x401000), args=[reg(20)])],
+        0x6000: [Assignment(None, reg(8), c(1)), Jump(None, c(0x7000))],
+        0x7000: [Call(None, c(0x402000), args=[reg(8)])],
+    }
+    chain = {addr: Block(addr, 1, statements=stmts) for addr, stmts in blocks.items()}
+    graph = networkx.DiGraph()
+    for a, b in [(H, M), (M, 0x6000), (0x6000, 0x7000)]:
+        graph.add_edge(chain[a], chain[b])
+    simplifier = simplifier_for(graph)
+    simplifier._hammocks_to_collapse = [((H, None), (M, None), [])]
+    simplifier._collapse_dead_hammocks()
+    assert len(graph.nodes()) == 3 and chain[0x6000] in graph and chain[0x7000] in graph
+    # not if the block after it can be reached from elsewhere, or loops back
+    for extra in [(0x5000, M)], [(M, H)]:
+        graph = networkx.DiGraph()
+        for a, b in DIAMOND_EDGES + [(0x5000, H)] + extra:
+            graph.add_edge(nodes[a], nodes[b])
+        simplifier = simplifier_for(graph)
+        simplifier._hammocks_to_collapse = [((H, None), (M, None), [(A, None), (B, None)])]
+        simplifier._collapse_dead_hammocks()
+        if extra == [(0x5000, M)]:
+            assert set(graph.nodes()) == {nodes[H], nodes[M], nodes[0x5000]}
+        else:
+            # a loop of two blocks becomes a block that loops on itself
+            assert len(graph.nodes()) == 2
+            merged = next(b for b in graph.nodes() if b is not nodes[0x5000])
+            assert graph.has_edge(merged, merged) and graph.has_edge(nodes[0x5000], merged)
     # an arm something else jumps into is left where it is
     graph = networkx.DiGraph()
     for a, b in DIAMOND_EDGES + [(0x5000, A)]:
