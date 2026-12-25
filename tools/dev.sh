@@ -7,6 +7,9 @@
 #   tools/dev.sh replay <sample> [out.c]   decompile-only replay (about a minute; needs
 #                                          samples/<sample>/decompiled_dump.json.gz from an earlier run)
 #   tools/dev.sh run <sample>              full pipeline run of samples/<sample>/script.py
+#   tools/dev.sh watch <sample> <out> <start-addrs> <end-addrs>
+#                                          full run that records one instruction window after every
+#                                          front-end pass (tools/watch_passes.py)
 #   tools/dev.sh py <file.py> [args...]    run a python file (path relative to the repo)
 #
 # Environment: PUSHAN_IMAGE (default pushan-artifact:latest),
@@ -40,7 +43,7 @@ TESTS="test_flag_condition_recovery test_masked_select_to_ite test_ite_hoist tes
        test_block_eval test_symbolizer_snapshots test_rda_vex_registers test_rda_cookie_check test_dead_definition_cycles test_stale_based_loads test_graph_order test_block_entry_sp test_stack_temp_forwarding
        test_static_store_load_forwarding test_bitwise_canonicalization
        test_equality_with_offset test_propagator_logical_or test_call_defines_pointed_variable
-       test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie test_static_slot_promotion
+       test_divmod_of_zero_extended test_escaped_stack_offsets test_jump_targets test_rep_string_loops test_string_literals test_cascading_conversions test_deterministic_output test_variadic_argument_types test_return_duplication test_stack_cookie test_static_slot_promotion test_indexed_static_loads
        test_claripy_shared_weak_sets test_function_block_cache"
 
 cmd="${1:-}"
@@ -69,13 +72,18 @@ case "$cmd" in
     docker run --rm "${MOUNTS[@]}" -w "/work/samples/$sample" "$IMAGE" \
       bash -c "source /opt/pushan/bin/activate && python script.py"
     ;;
+  watch)
+    sample="${1:?usage: dev.sh watch <sample> <out-file> <start-addrs> <end-addrs>}"
+    out="${2:?usage: dev.sh watch <sample> <out-file> <start-addrs> <end-addrs>}"
+    docker run --rm "${MOUNTS[@]}" -w "/work/samples/$sample" "$IMAGE"       bash -c "source /opt/pushan/bin/activate && python /work/tools/watch_passes.py '/work/$out' '$3' '$4'"
+    ;;
   py)
     file="${1:?usage: dev.sh py <file.py> [args...]}"
     shift
     docker run --rm "${MOUNTS[@]}" -w /work "$IMAGE" "$PY" "/work/$file" "$@"
     ;;
   *)
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

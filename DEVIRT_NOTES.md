@@ -23,7 +23,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 25 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … } return 0;` |
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
-| newstar_backdoor_themida (real malware, 32-bit) | Themida | 72 lines, the password test is a flag-helper expression, strings are bare addresses | 62 lines, `v12 = strcmp(…, "123"); if (!v12) { send(…, "Hai there! =)", 13, …); … CreateProcessA(…, "cmd", …); } else { send(…, "Invalid Password", 16, …); closesocket(…); }`; the locals are still reached through the VM's context (see the frontier list) |
+| newstar_backdoor_themida (real malware, 32-bit) | Themida | 72 lines, the password test is a flag-helper expression, strings are bare addresses, every local is reached through a global of the VM | 70 lines, the VMProtect build's program: `v15 = 2; v16 = htons(1234); v17 = htonl(0); bind(v21, &v15, 16); … v27 = strcmp(&v18, "123"); if (!v27) { send(…, "Hai there! =)", 13, …); v5 = 68; … CreateProcessA(…, "cmd", …, &v5, &v4); } else { send(…, "Invalid Password", 16, …); closesocket(…); }`, no global left |
 | newstar_infect_themida (real malware, 32-bit) | Themida | 35 lines, both conditions flag-helper expressions, `v8 = security_check_cookie(…); return v8;` | 25 lines, `if (v5 == -1) return 1;`, `v0 = v5; … while (true) { CopyFileW(…); v6 = FindNextFileW(v0, &v1); if (!v6) break; … } return 0;`, no global left |
 | hunatcha_themida (real malware, 32-bit) | Themida | 38 lines, loop test and `if` are flag-helper expressions, strings are bare addresses | 32 lines, `for (v2 = 0; table[v2]; v2 += 1) { …; if (v6) {…} }`, `strcat(&v1, "\\updater.exe")` |
 
@@ -101,7 +101,7 @@ a VEX flag-helper call):
 | loop_ultra_vmp | 111 | 14 | 4 | 0 |
 | loop_vmp | 108 | 14 | 4 | 0 |
 | netsky1_vmp | 222 | 97 | 8 | 0 |
-| newstar_backdoor_themida | 72 | 62 | 1 | 0 |
+| newstar_backdoor_themida | 72 | 70 | 1 | 0 |
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
 | newstar_infect_themida | 35 | 25 | 2 | 0 |
@@ -1033,6 +1033,35 @@ call is given; each of the rules above, removed in turn, is caught.
 
   With these the simplifier also converges sooner: `smt_no_solve_ultra_vmp`
   is down to 125 statements after five rounds instead of 1,096.
+* **The VM's own registers were deleted from under their readers**
+  (`analyses/vm_deobfuscation/vm_deobfuscation.py`, the whole-CFG dead
+  assignment removal; its comment calls the part about static memory "an
+  unsafe simplification, assumes all constant addresses have been propagated
+  correctly and completely"). On the way into its VM Themida pushes the
+  registers and parks the address of that block in a context slot; handlers
+  then read a native register as `[[slot] + 8]`. Which slot a handler reads is
+  an operand it decrypts with a rolling key, `index = (operand ^ [key]) &
+  0xffff`, address `context + index`, and until the key has been folded
+  nobody knows the address. A load from an unknown address is no use of
+  anything on record, so the store that fills the slot was a store without a
+  use that a later VM entry overwrites, and was removed — in
+  `newstar_backdoor_themida` 64 of 66 times, over twenty rounds, while the
+  loads stayed and were resolved later. The decompiler then got loads of a
+  slot nothing had written: `sa.sin_family = AF_INET` came out as
+  `*((short *)(*((int *)(8 + g_eb8e85)) - 224)) = 2;`, the result of `htons`
+  was not assigned, and the `STARTUPINFO` fields were
+  `*((int *)(g_eb8ea1 - 696)) = 68;`. Found by recording the VEX of the
+  storing instruction after every pass of a full run (`tools/watch_passes.py`,
+  see "Working on it").
+
+  A load whose address is "a static address plus something not known yet" is
+  now looked for in every block, and a static store without a recorded use is
+  kept while it is in memory where such a load runs: live on entry to the
+  load's block, or made earlier in it, and within 64 KiB above the load's
+  base. The pass runs again after the address has been folded, and then the
+  store has its use or is really dead. With it the full run of that sample
+  gives the VMProtect build's output, locals and all; `loop_themida` comes out
+  unchanged, and the run times are the same (2 h 9 min and 15 min).
 * **A store through a pointer was deleted when nothing was seen to read it**
   (`analyses/decompiler/ail_simplifier.py`). `timeout.tv_sec = 0;
   timeout.tv_usec = 0; FD_SET(s, &writefds); select(0, NULL, &writefds, NULL,
@@ -1130,6 +1159,18 @@ wrong base and the output is visibly wrong — bare addresses for strings,
 unfolded opaque predicates.) The passes add no measurable time (62 s with, 62 s
 without, on `loop_ultra_vmp`).
 
+What a replay cannot show is a mistake of the front end, since the dump it
+starts from already contains it. For that,
+
+```
+tools/dev.sh watch <sample> watch.txt <start-addrs> <end-addrs>
+```
+
+runs the whole pipeline and records the VEX of one stretch of instructions in
+every node after every pass, writing down each pass after which it differs.
+The pass that deletes or rewrites an instruction is then a matter of reading
+down the file (`tools/watch_passes.py`).
+
 ## Known frontier
 
 * One flag-word spill survives in `just_if_vmp` and `just_if_ultra_vmp`
@@ -1158,18 +1199,6 @@ without, on `loop_ultra_vmp`).
   but takes five and a half hours, three of them in the symbolizer's last
   run.) `hunatcha_ultra_vmp` needs time instead: three hours were not
   enough for its symbolizer.
-* `newstar_backdoor_themida` has its conditions and strings, but the frame is
-  not a frame yet: `sa.sin_family = AF_INET` is printed as
-  `*((short *)(*((int *)(8 + g_eb8e85)) - 224)) = 2;` and the `STARTUPINFO`
-  fields as `*((int *)(g_eb8ea1 - 696)) = 68;`. (The socket, which the VM
-  keeps in another slot, is a local since `static_slot_promotion.py`.)
-  `g_eb8e85` and `g_eb8ea1` are slots of Themida's context: the first holds the address of the registers the
-  VM pushed on entry (offset 8 is the saved `ebp`), the second is the VM
-  register that carries `ebp`. The stores that fill them on the way into the
-  VM are gone from the first stretch of the function when the decompiler gets
-  it, while the loads are still there, so nothing ties `g_eb8ea1 - 224` to the
-  stack, and the slots count as read before they are written. The result of `htons` is not assigned for the same reason. This is
-  in the front end, before the decompiler, and has not been traced.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
   removed when they close a cycle.

@@ -23,7 +23,7 @@ from angr.analyses.reaching_definitions.function_handler import FunctionHandler
 from angr.analyses.reaching_definitions.subject import Subject
 from angr.knowledge_plugins.cfg.cfg_node import CFGENode
 from angr.knowledge_plugins.key_definitions.atoms import Tmp, Register, MemoryLocation
-from angr.knowledge_plugins.key_definitions.constants import OP_AFTER, ObservationPointType
+from angr.knowledge_plugins.key_definitions.constants import OP_AFTER, OP_BEFORE, ObservationPointType
 from angr.errors import SimMemoryMissingError
 from pyvex.expr import DataSensitiveRdTmp
 from pyvex.const import U64, U32
@@ -697,6 +697,78 @@ def logtime(func):
             return func(*args, **kwargs)
 
     return timed_func
+def indexed_static_loads(irsb, lowest, highest):
+    """
+    The loads of a block whose address is a static address plus something that is not a constant (yet):
+    a list of (statement index, the static address).
+
+    Themida reads its VM registers as ``[context + index]`` and decrypts the index with a rolling key,
+    ``index = (operand ^ [key]) & 0xffff``.  Until the key has been folded, nothing knows which slot such a
+    load reads, and the reaching definitions record no use for it.
+    """
+    consts = {}
+    based = {}
+    reg_consts = {}  # register offset -> (constant, type) of the last PUT
+    reg_based = {}
+    found = []
+
+    def const_of(expr):
+        if isinstance(expr, pyvex.expr.Const):
+            return expr.con.value
+        if isinstance(expr, pyvex.expr.RdTmp):
+            return consts.get(expr.tmp)
+        return None
+
+    def base_of(expr):
+        return based.get(expr.tmp) if isinstance(expr, pyvex.expr.RdTmp) else None
+
+    for idx, stmt in enumerate(irsb.statements):
+        addr = None
+        if isinstance(stmt, pyvex.stmt.WrTmp):
+            data = stmt.data
+            if isinstance(data, pyvex.expr.Const):
+                consts[stmt.tmp] = data.con.value
+            elif isinstance(data, pyvex.expr.RdTmp):
+                if data.tmp in consts:
+                    consts[stmt.tmp] = consts[data.tmp]
+                elif data.tmp in based:
+                    based[stmt.tmp] = based[data.tmp]
+            elif isinstance(data, pyvex.expr.Binop) and data.op in ("Iop_Add32", "Iop_Add64"):
+                left, right = data.args
+                for one, other in ((left, right), (right, left)):
+                    value = const_of(one)
+                    if value is not None and const_of(other) is None:
+                        if lowest <= value <= highest:
+                            based[stmt.tmp] = value
+                        elif base_of(other) is not None:
+                            based[stmt.tmp] = base_of(other)
+                        break
+            elif isinstance(data, pyvex.expr.Get):
+                # the address usually goes through a register: add edx, ebx / mov edx, [edx]
+                if data.offset in reg_consts and reg_consts[data.offset][1] == data.ty:
+                    consts[stmt.tmp] = reg_consts[data.offset][0]
+                elif data.offset in reg_based and reg_based[data.offset][1] == data.ty:
+                    based[stmt.tmp] = reg_based[data.offset][0]
+            elif isinstance(data, pyvex.expr.Load):
+                addr = data.addr
+        elif isinstance(stmt, pyvex.stmt.Put):
+            reg_consts.pop(stmt.offset, None)
+            reg_based.pop(stmt.offset, None)
+            try:
+                ty = stmt.data.result_type(irsb.tyenv)
+            except Exception:  # pylint:disable=broad-except
+                ty = None
+            if ty is not None and const_of(stmt.data) is not None:
+                reg_consts[stmt.offset] = (const_of(stmt.data), ty)
+            elif ty is not None and base_of(stmt.data) is not None:
+                reg_based[stmt.offset] = (base_of(stmt.data), ty)
+        elif isinstance(stmt, pyvex.stmt.LoadG):
+            addr = stmt.addr
+        if addr is not None and base_of(addr) is not None:
+            found.append((idx, base_of(addr)))
+    return found
+
+
 class VMDeobfuscation(Analysis):
 
     def __init__(self, vsp_reg, prev_unroll_vm_addrs=None, start_addr=None, start_state=None, cfg_fast_graph=None,
@@ -4978,21 +5050,36 @@ class VMDeobfuscation(Analysis):
                     if not (pred_node.is_simprocedure and pred_node.name == "exit"):
                         leaf_nodes_list.append(('node', (pred_node.addr, pred_node.block_id), OP_AFTER))
 
+        # the nodes that read static memory at an address that is not known yet (see indexed_static_loads):
+        # what is in that memory when such a node is entered may be what it reads
+        indexed_loads = {}
+        if self.allow_global_mem_simplifications and getattr(self.project, "vm_deob_keep_indexed_static_stores", True):
+            main_object = self.project.loader.main_object
+            for node in dsa_new_model.graph.nodes():
+                if node.is_simprocedure or getattr(node, "irsb", None) is None:
+                    continue
+                loads = indexed_static_loads(node.irsb, main_object.min_addr, main_object.max_addr)
+                if loads:
+                    indexed_loads[node.block_id] = (node, loads)
+        indexed_load_points = [('node', (node.addr, node.block_id), OP_BEFORE) for node, _ in indexed_loads.values()]
+
         rd = self.project.analyses.ReachingDefinitions(subject=Subject((dsa_new_model.graph, start_node)),
                                                        track_tmps=True,
                                                        track_consts=False,
                                                        max_iterations=3,
-                                                       observation_points=leaf_nodes_list
+                                                       observation_points=leaf_nodes_list + indexed_load_points
                                                        )
         rd.model.liveness.def_to_liveness = None
         rd.model.liveness.loc_to_defs = None
-        all_live_defs = list(rd.observed_results.values())
+        all_live_defs = [live_definitions for key, live_definitions in rd.observed_results.items()
+                         if key[2] == OP_AFTER]
         merged_live_defs, merge_occured= all_live_defs[0].merge(*[live_definitions for live_definitions in all_live_defs[1:]])
 
         # live_defs = rd.one_result
 
         # Find dead assignments
         dead_defs_locs = set()
+        dead_static_defs = []
         all_defs = rd.all_definitions
 
         # There can be multiple memory definitions for the same location with different stack offset because of rd_state merging
@@ -5056,6 +5143,44 @@ class VMDeobfuscation(Analysis):
 
                 if d not in defs_:
                     dead_defs_locs.add(d.codeloc)
+                    if isinstance(d.atom, atoms.MemoryLocation) and isinstance(d.atom.addr, int):
+                        dead_static_defs.append(d)
+
+        # a store to static memory that has no use on record may still be read by a load whose address is not
+        # known yet.  keep it if it is in memory where such a load runs: live on entry to the load's node, or
+        # made earlier in that node.  (samples/newstar_backdoor_themida: the store that parks the address of
+        # the saved registers in the VM context was removed in every stretch but the last, the loads of it
+        # stayed, and the frame came out as ``*(g_eb8ea1 - 696) = 68``.)  the pass runs again when the address
+        # has been folded, and by then the store either has its use or really is dead.
+        if indexed_loads and dead_static_defs:
+            by_slot = defaultdict(list)
+            for d in dead_static_defs:
+                by_slot[(d.atom.addr, d.atom.size, d.atom.endness)].append(d)
+            kept = set()
+            for block_id, (node, loads) in indexed_loads.items():
+                bases = {base for _, base in loads}
+                live = rd.observed_results.get(('node', (node.addr, block_id), OP_BEFORE))
+                last_load = max(idx for idx, _ in loads)
+                for (addr, size, endness), defs in by_slot.items():
+                    if not any(base <= addr < base + 0x10000 for base in bases):
+                        continue
+                    if live is not None:
+                        try:
+                            vs = live.memory_definitions.load(addr, size=size, endness=endness)
+                        except SimMemoryMissingError:
+                            vs = None
+                        if vs is not None:
+                            reaching = set()
+                            for values in vs.values():
+                                for value in values:
+                                    reaching.update(live.extract_defs(value))
+                            for d in defs:
+                                if d in reaching:
+                                    kept.add(d.codeloc)
+                    for d in defs:
+                        if d.codeloc.block_id == block_id and d.codeloc.stmt_idx < last_load:
+                            kept.add(d.codeloc)
+            dead_defs_locs -= kept
 
 
         #Remove dead assignments

@@ -44,7 +44,7 @@ _l = logging.getLogger(name=__name__)
 MAX_SLOT_SIZE = 16
 SLOT_SPACING = 16
 GAP_BELOW_FRAME = 0x1000
-LARGEST_FRAME = 0x1000000  # a "stack offset" beyond this is the stack pointer inside some junk arithmetic
+LARGEST_FRAME = 0x100000  # a "stack offset" beyond this is the stack pointer inside some junk arithmetic
 
 _LIST_ATTRS = ("operands", "args", "ret_exprs", "stmts")
 _CHILD_ATTRS = ("operand", "addr", "data", "src", "dst", "condition", "target", "true_target", "false_target",
