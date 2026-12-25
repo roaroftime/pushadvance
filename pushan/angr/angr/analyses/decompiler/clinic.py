@@ -41,6 +41,7 @@ from .peephole_optimizations import PeepholeOptimizationStmtBase, PeepholeOptimi
 from .block_entry_sp import recover_block_entry_sp, entry_sp_init_values
 from .rep_string_loops import convert_rep_loops, absorb_peeled_iterations
 from .stack_cookie import remove_cookie_checks
+from .static_slot_promotion import promote_static_slots
 if TYPE_CHECKING:
     from angr.knowledge_plugins.cfg import CFGModel
     from .decompilation_cache import DecompilationCache
@@ -329,6 +330,15 @@ class Clinic(Analysis):
             convert_rep_loops(ail_graph, self.project)
         except Exception:  # pylint:disable=broad-except
             l.warning("Converting rep-prefixed string loops failed; continuing without it.", exc_info=True)
+
+        # a VM that keeps its registers at static addresses (Themida): where the function's stores to static
+        # addresses are its own business, the slots it writes before it reads them are its variables, and as
+        # stack slots their values reach the blocks that use them.  from here on (call sites exist, so what a
+        # call is given is visible) every function-level simplification starts with a look for such slots:
+        # the junk that mentions their addresses goes away round by round.
+        self._static_slots_promotable = self.allow_global_dead_ass_elim and getattr(
+            self.project, "ail_promote_static_slots", True
+        )
 
         # Run simplification passes
         self._update_progress(65.0, text="Running simplifications 2")
@@ -2528,6 +2538,12 @@ class Clinic(Analysis):
         """
         Simplify the entire function until it reaches a fixed point.
         """
+
+        if getattr(self, "_static_slots_promotable", False):
+            try:
+                promote_static_slots(ail_graph)
+            except Exception:  # pylint:disable=broad-except
+                l.warning("Promoting static slots failed; continuing without it.", exc_info=True)
 
         for idx in range(max_iterations):
             simplified = self._simplify_function_once(

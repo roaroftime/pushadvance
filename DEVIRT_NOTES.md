@@ -23,7 +23,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
 | newstar_backdoor_themida (real malware, 32-bit) | Themida | 72 lines, the password test is a flag-helper expression, strings are bare addresses | 62 lines, `v12 = strcmp(…, "123"); if (!v12) { send(…, "Hai there! =)", 13, …); … CreateProcessA(…, "cmd", …); } else { send(…, "Invalid Password", 16, …); closesocket(…); }`; the locals are still reached through the VM's context (see the frontier list) |
-| newstar_infect_themida (real malware, 32-bit) | Themida | 35 lines, both conditions flag-helper expressions, `v8 = security_check_cookie(…); return v8;` | 26 lines, `if (v4 == -1) return 1;`, `while (true) { CopyFileW(…); v5 = FindNextFileW(g, &v0); if (!v5) break; … } return 0;` |
+| newstar_infect_themida (real malware, 32-bit) | Themida | 35 lines, both conditions flag-helper expressions, `v8 = security_check_cookie(…); return v8;` | 25 lines, `if (v5 == -1) return 1;`, `v0 = v5; … while (true) { CopyFileW(…); v6 = FindNextFileW(v0, &v1); if (!v6) break; … } return 0;`, no global left |
 | hunatcha_themida (real malware, 32-bit) | Themida | 38 lines, loop test and `if` are flag-helper expressions, strings are bare addresses | 32 lines, `for (v2 = 0; table[v2]; v2 += 1) { …; if (v6) {…} }`, `strcat(&v1, "\\updater.exe")` |
 
 Each matches the original source (`if (input == 5) … else …`,
@@ -103,7 +103,7 @@ a VEX flag-helper call):
 | newstar_backdoor_themida | 72 | 62 | 1 | 0 |
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
-| newstar_infect_themida | 35 | 26 | 2 | 0 |
+| newstar_infect_themida | 35 | 25 | 2 | 0 |
 | newstar_infect_ultra_vmp | 81 | 25 | 7 | 0 |
 | newstar_infect_vmp | 82 | 25 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
@@ -680,6 +680,54 @@ inside the first. They are replaced after structuring instead: a `goto` whose
 label stands in front of nothing but a `return` becomes that `return`, and the
 label goes when nothing jumps to it any more.
 
+### 14. `static_slot_promotion.py` — the VM's registers as locals
+
+Themida keeps the registers of its VM at fixed addresses in its own section.
+What the program holds in a register across a call or around a loop therefore
+travels through global memory, and nothing in the decompiler carries a value
+through global memory from one block to the next (rule 6 above works inside a
+block). `newstar_infect_themida` kept its search handle that way:
+
+```c
+    v4 = FindFirstFileW(L"*.exe", &v0);
+    g_5851ea = v4;
+    ...
+        v5 = FindNextFileW(g_5851ea, &v0);
+```
+
+The VMProtect build of the same program has no such global, because
+VMProtect's context is on the stack. So the slots are moved to the stack,
+below everything the function has there and 16 bytes apart, and from then on
+they are private stack temporaries like VMProtect's to every later pass. A
+slot is moved only if the function, taken alone, could not tell:
+
+* the sample says that the function's stores to static addresses are its own
+  business (`allow_global_dead_ass_elim`, the same switch that already lets
+  such stores be deleted when nothing reads them);
+* every access that touches the slot is a plain load or store of exactly that
+  address and size;
+* its address is not used as a value anywhere;
+* on every path from the entry it is written before it is read. A slot that is
+  read first holds something from before the call — a real global (the drive
+  table of `hunatcha_themida` stays `g_404000`), or context the function did
+  not set up;
+* it is not only ever set to 0 or 1: that is the flag the front end makes
+  when it splits a branch the VM takes twice, and upstream's
+  `remove_redundant_conditional_check` folds it back while it is at its static
+  address.
+
+The addresses of the slots are also operands of Themida's junk arithmetic
+(`… & 0xeb8e7d) & 0xeb8eb0) + …`), which counts as "used as a value" until the
+junk is gone, so the pass runs at the start of every function-level
+simplification after call sites are made; in `newstar_infect_themida` 19
+slots go on the first round and the handle's slot six rounds later. The
+output is then the VMProtect build's, `v0 = v5; … FindNextFileW(v0, &v1)`, with
+no `extern` left. The 22 samples without such slots replay unchanged.
+
+The tests run random functions before and after the pass, with different
+random contents in static memory and on the stack, and compare what every
+call is given; each of the rules above, removed in turn, is caught.
+
 ## Fixes to upstream behaviour found on the way
 
 * **Propagator inlined loads past the store that overwrites them**
@@ -1047,13 +1095,14 @@ without, on `loop_ultra_vmp`).
 * `newstar_backdoor_themida` has its conditions and strings, but the frame is
   not a frame yet: `sa.sin_family = AF_INET` is printed as
   `*((short *)(*((int *)(8 + g_eb8e85)) - 224)) = 2;` and the `STARTUPINFO`
-  fields as `*((int *)(g_eb8ea1 - 696)) = 68;`. `g_eb8e85` and `g_eb8ea1` are
-  slots of Themida's context: the first holds the address of the registers the
+  fields as `*((int *)(g_eb8ea1 - 696)) = 68;`. (The socket, which the VM
+  keeps in another slot, is a local since `static_slot_promotion.py`.)
+  `g_eb8e85` and `g_eb8ea1` are slots of Themida's context: the first holds the address of the registers the
   VM pushed on entry (offset 8 is the saved `ebp`), the second is the VM
   register that carries `ebp`. The stores that fill them on the way into the
   VM are gone from the first stretch of the function when the decompiler gets
   it, while the loads are still there, so nothing ties `g_eb8ea1 - 224` to the
-  stack. The result of `htons` is not assigned for the same reason. This is
+  stack, and the slots count as read before they are written. The result of `htons` is not assigned for the same reason. This is
   in the front end, before the decompiler, and has not been traced.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
