@@ -49,7 +49,7 @@ void VM_1()
     }
     else
     {
-        send(v24, "Hai there! =)", 13, 0);
+        send(v2, "Hai there! =)", 13, 0);
         v3 = 68;
         v7 = 0;
         v11 = 2;

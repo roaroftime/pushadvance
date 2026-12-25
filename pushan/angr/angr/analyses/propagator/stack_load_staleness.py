@@ -924,6 +924,14 @@ def has_stale_stack_load_source(
         if key in seen_sources:
             continue
         seen_sources.add(key)
+        # the statement that read the slot may itself write over part of it: ``STORE(sp-82) = Load(sp-88)``,
+        # eight bytes each (VMProtect's VM stack moves in steps of two).  afterwards Load(sp-88) is something
+        # else, and what was stored at sp-82 must not be read back as it.
+        if 0 <= source_idx < len(block.statements):
+            own_aliases = aliases_by_stmt[source_idx] if source_idx < len(aliases_by_stmt) else {}
+            own_range = _stmt_stack_store_range(block.statements[source_idx], aliases=own_aliases)
+            if own_range is not None and own_range != load_range and _ranges_overlap(own_range, load_range):
+                return True
         if _stack_store_between(block, load_range, source_idx, current_stmt_idx, aliases_by_stmt):
             return True
         if _transitive_stack_copy_is_stale(block, load_range, source_idx, current_stmt_idx, aliases_by_stmt):

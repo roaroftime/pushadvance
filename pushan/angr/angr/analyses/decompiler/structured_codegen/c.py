@@ -2352,6 +2352,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
         self._inlined_strings: Set[SimMemoryVariable] = set()
         self._function_pointers: Set[SimMemoryVariable] = set()
         self.ailexpr2cnode: Optional[Dict[Tuple[Expr.Expression, bool], CExpression]] = None
+        self._cnode_by_object: Dict[Tuple[int, bool], Tuple[Any, CExpression]] = {}
         self.cnode2ailexpr: Optional[Dict[CExpression, Expr.Expression]] = None
         self._indent = indent
         self.show_casts = show_casts
@@ -2411,6 +2412,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
 
         # memo
         self.ailexpr2cnode = {}
+        self._cnode_by_object = {}
 
         if self._func_args:
             arg_list = [self._variable(arg, None) for arg in self._func_args]
@@ -2927,8 +2929,13 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
     #
 
     def _handle(self, node, is_expr: bool = True, lvalue: bool = False):
-        if (node, is_expr) in self.ailexpr2cnode:
-            return self.ailexpr2cnode[(node, is_expr)]
+        # the cache goes by the object, not by equality: two reads of eax compare equal (same register, same
+        # width, same idx) while they are linked to different variables, and looked up by equality every one of
+        # them was printed as the variable of the first (samples/netsky1_vmp: three conditions on three calls'
+        # results all read ``v30``).  ailexpr2cnode is still filled for those who map expressions to C nodes.
+        cached = self._cnode_by_object.get((id(node), is_expr))
+        if cached is not None and cached[0] is node:
+            return cached[1]
 
         handler: Optional[Callable] = self._handlers.get(node.__class__, None)
         if handler is not None:
@@ -2937,6 +2944,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
                 converted = handler(node, is_expr=is_expr)
             else:
                 converted = handler(node, lvalue=lvalue)
+            self._cnode_by_object[(id(node), is_expr)] = (node, converted)
             self.ailexpr2cnode[(node, is_expr)] = converted
             return converted
         raise UnsupportedNodeTypeError("Node type %s is not supported yet." % type(node))

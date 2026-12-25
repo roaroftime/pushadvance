@@ -157,6 +157,31 @@ def test_stack_load_overwritten_through_resolvable_register():
     assert not has_stale_stack_load_source(blk, defn, d, u, resolve_base=knows)
 
 
+def test_a_store_over_part_of_the_slot_it_read():
+    """
+    samples/smt_no_solve_ultra_vmp: ``STORE(sp-82) = Load(sp-88)``, eight bytes each.  The store changes the top two
+    bytes of the slot it read, so the value it stored must not be read back as ``Load(sp-88)`` further down (the
+    output had ``v3 = v2; v5 = v7 + v2`` for ``v5 = v7 + v6 % 10``).
+    """
+    def slot(off):
+        return Load(None, StackBaseOffset(None, 64, off), 8, "Iend_LE")
+
+    def put(off, data):
+        return Store(None, StackBaseOffset(None, 64, off), data, 8, "Iend_LE")
+
+    defn = slot(-88)
+    use = put(-24, BinaryOp(None, "Add", [slot(-90), slot(-82)], False))
+    blk = _block([put(-82, defn), use])
+    assert _stale(blk, defn, 0, 1)
+    # a slot next to it is another matter
+    blk = _block([put(-80, defn), use])
+    assert not _stale(blk, defn, 0, 1)
+    # the value read into a temporary first: the store that reads the temporary is not where the slot was read
+    t = Tmp(None, None, 9, 64)
+    blk = _block([Assignment(None, t, defn), put(-82, t), use])
+    assert _stale(blk, defn, 0, 2)
+
+
 def test_children_reach_into_flag_helpers():
     t = Tmp(None, None, 7, 64)
     assert _collect_tmp_ids(rflags(t)) == {7}

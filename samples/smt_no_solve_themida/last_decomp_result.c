@@ -1,40 +1,25 @@
-extern char g_7ff6b5b9c000;
-extern char g_7ff6b5b9c014;
-extern char g_7ff6b5b9c01c;
-extern char g_7ff6b5b9c028;
-extern char g_7ff6b5bfebb9;
-extern char g_7ff6b5bfecd3;
-
 int VM_1()
 {
-    void* v0;  // [bp-0x28], Other Possible Types: unsigned long long
-    unsigned long long v1;  // [bp-0x20], Other Possible Types: char
-    unsigned long v2;  // [bp-0x18]
+    unsigned long v0;  // [bp-0x11a0], Other Possible Types: void*, unsigned long long
+    void* v1;  // [bp-0x28]
+    unsigned long v2;  // [bp-0x20], Other Possible Types: char
 
-    v0 = 0;
-    printf(&g_7ff6b5b9c000);
-    scanf(&g_7ff6b5b9c014, (unsigned int)&v1);
-    for (; !((char)[D] amd64g_calculate_rflags_all(0x8<64>, Load(addr=stack_base-32, size=8, endness=Iend_LE), 0x0<64>, 0x1<64>) & 64); v1 = (0 CONCAT g_7ff6b5bfebb9) /m 10)
+    v1 = 0;
+    printf("Enter a number: ");
+    scanf("%llu", &v2);
+    for (; v2; v2 /= 10)
     {
-        g_7ff6b5bfebb9 = v0 * 32;
-        g_7ff6b5bfebb9 = g_7ff6b5bfebb9 + v0;
-        v2 = g_7ff6b5bfebb9;
-        g_7ff6b5bfebb9 = *((long long *)&v1);
-        g_7ff6b5bfebb9 = v2 + (long long)((0 CONCAT g_7ff6b5bfebb9) /m 10 >> 64);
-        v0 = g_7ff6b5bfebb9;
-        g_7ff6b5bfebb9 = g_7ff6b5bfebb9 >> 3;
-        g_7ff6b5bfebb9 = v0 ^ g_7ff6b5bfebb9;
-        v0 = g_7ff6b5bfebb9;
-        g_7ff6b5bfebb9 = *((long long *)&v1);
+        v0 = v1 * 32;
+        v0 += v1;
+        v0 += v2 % 10;
+        v1 = v0;
+        v0 >>= 3;
+        v0 = v1 ^ v0;
+        v1 = v0;
     }
-    if (((char)[D] amd64g_calculate_rflags_all(0x8<64>, Load(addr=stack_base-40, size=8, endness=Iend_LE), 0xcdcfe0978055<64>, 0x1<64>) & 64))
-    {
-        printf(&g_7ff6b5b9c028);
-    }
+    if (v1 != 226292709949525)
+        printf("Wrong!");
     else
-    {
-        g_7ff6b5bfecd3 = &g_7ff6b5b9c01c;
-        printf(g_7ff6b5bfecd3);
-    }
+        printf("Correct!");
     return 0;
 }

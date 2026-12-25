@@ -290,6 +290,7 @@ class AILSimplifier(Analysis):
         self._calls_to_remove: Set[CodeLocation] = set()
         self._assignments_to_remove: Set[CodeLocation] = set()
         self._dead_stack_store_groups_checked = False
+        self._hammocks_to_collapse = []
         self.blocks = {}  # Mapping nodes to simplified blocks
 
         self.simplified: bool = False
@@ -332,6 +333,7 @@ class AILSimplifier(Analysis):
                 _l.debug("... dead assignments removed")
                 self.simplified = True
                 self._rebuild_func_graph()
+                self._collapse_dead_hammocks()
                 self._clear_cache()
 
             _l.debug("Unifying local variables")
@@ -364,6 +366,7 @@ class AILSimplifier(Analysis):
             _l.debug("... dead assignments removed")
             self.simplified = True
             self._rebuild_func_graph()
+            self._collapse_dead_hammocks()
 
     def _rebuild_func_graph(self):
         def _handler(node):
@@ -1653,6 +1656,12 @@ class AILSimplifier(Analysis):
                         return False
             return True
 
+        blocks_by_key = {}
+        for old_block in self.func_graph.nodes():
+            block = self.blocks.get(old_block, old_block)
+            if isinstance(block, Block):
+                blocks_by_key[block.addr, block.idx] = block
+
         def_: Definition
         for def_ in rd.all_definitions:
             if def_.dummy:
@@ -1664,12 +1673,20 @@ class AILSimplifier(Analysis):
 
             if not uses:
                 if not isinstance(def_.codeloc, ExternalCodeLocation):
+                    block = blocks_by_key.get((def_.codeloc.block_addr, def_.codeloc.block_idx))
+                    if (block is not None and def_.codeloc.stmt_idx is not None
+                            and 0 <= def_.codeloc.stmt_idx < len(block.statements)
+                            and not self._is_static_definition(def_)
+                            and self._is_pointer_store(block.statements[def_.codeloc.stmt_idx])):
+                        continue
                     stmts_to_remove_per_block[(def_.codeloc.block_addr, def_.codeloc.block_idx)].add(
                         def_.codeloc.stmt_idx
                     )
 
+        dead_hammocks = []
         if getattr(self.project, "ail_remove_dead_definition_cycles", True):
-            for block_key, indices in self._dead_definition_cycles(rd, may_go_when_unused).items():
+            dead, dead_hammocks = self._dead_definition_cycles(rd, may_go_when_unused)
+            for block_key, indices in dead.items():
                 stmts_to_remove_per_block[block_key].update(indices)
 
         for codeloc in self._calls_to_remove | self._assignments_to_remove:
@@ -1744,9 +1761,299 @@ class AILSimplifier(Analysis):
             new_block.statements = new_statements
             self.blocks[old_block] = new_block
 
+        # a branch nothing depends on: its head jumps straight to where its arms meet.  the arms themselves are
+        # taken out of the graph once it has been rebuilt (_collapse_dead_hammocks)
+        if dead_hammocks:
+            heads = {head: target for head, target, _ in dead_hammocks}
+            for old_block in self.func_graph.nodes():
+                block = self.blocks.get(old_block, old_block)
+                if not isinstance(block, Block) or (block.addr, block.idx) not in heads or not block.statements:
+                    continue
+                last = block.statements[-1]
+                if not isinstance(last, ConditionalJump):
+                    continue
+                merge_addr, merge_idx = heads[block.addr, block.idx]
+                new_block = block.copy()
+                new_block.statements = block.statements[:-1] + [
+                    Jump(last.idx, Const(None, None, merge_addr, self.project.arch.bits), target_idx=merge_idx,
+                         **last.tags)
+                ]
+                self.blocks[old_block] = new_block
+                simplified = True
+            self._hammocks_to_collapse.extend(dead_hammocks)
+
         return simplified
 
-    def _dead_definition_cycles(self, rd, may_go_when_unused) -> Dict[Tuple[int, Optional[int]], Set[int]]:
+    @staticmethod
+    def _is_static_definition(def_) -> bool:
+        """The definition is of memory at a known static address (where a store through a pointer ended up)."""
+        return isinstance(def_.atom, atoms.MemoryLocation) and isinstance(def_.atom.addr, int)
+
+    @staticmethod
+    def _is_pointer_store(stmt) -> bool:
+        """
+        A store whose address is read from somewhere -- a slot, a register, a temporary -- and not spelled out.
+
+        Who reads what such a store writes is not something the recorded uses settle: where the pointer is
+        handed on in the same roundabout way, the reader is a callee.  samples/blaster_vmp writes
+        ``timeout.tv_usec = 0`` through a pointer the VM keeps in one slot and gives ``select()`` the struct
+        through another; the only use on record was a temporary nobody read, and when that went, the store
+        went.  Once the address has been propagated into it, it is an ordinary stack store and the rules for
+        those decide.  (A pointer that reaching definitions resolved to a static address is no such case: the
+        callers let those go as they let any store to static memory go.)
+        """
+        if not isinstance(stmt, Store):
+            return False
+
+        def reads(node, depth=0):
+            if depth > 100 or isinstance(node, (Load, Register, Tmp)):
+                return True
+            if isinstance(node, (Const, StackBaseOffset)):
+                return False
+            operands = getattr(node, "operands", None)
+            if isinstance(operands, (list, tuple)):
+                return any(reads(op, depth + 1) for op in operands)
+            operand = getattr(node, "operand", None)
+            if operand is not None:
+                return reads(operand, depth + 1)
+            return True  # something else: not an address that is spelled out
+
+        return reads(stmt.addr)
+
+    def _collapse_dead_hammocks(self) -> None:
+        """Take the arms of the branches that _remove_dead_assignments found dead out of the (rebuilt) graph."""
+        hammocks, self._hammocks_to_collapse = self._hammocks_to_collapse, []
+        if not hammocks:
+            return
+        by_key = {(b.addr, b.idx): b for b in self.func_graph.nodes() if isinstance(b, Block)}
+        for head_key, target_key, gone_keys in hammocks:
+            head, target = by_key.get(head_key), by_key.get(target_key)
+            gone = [by_key.get(k) for k in gone_keys]
+            if head is None or target is None or any(a is None for a in gone):
+                continue
+            if not head.statements or not isinstance(head.statements[-1], Jump):
+                continue
+            inside = set(gone) | {head}
+            if any(pred not in inside for arm in gone for pred in self.func_graph.predecessors(arm)):
+                continue
+            self.func_graph.remove_nodes_from(gone)
+            for succ in list(self.func_graph.successors(head)):
+                if succ is not target:
+                    self.func_graph.remove_edge(head, succ)
+            self.func_graph.add_edge(head, target)
+
+    def _tmp_users(self, blocks) -> Dict[Tuple, Set[Tuple]]:
+        """
+        For every assignment to a temporary that could be removed: the statements that may read what it assigns
+        (key of the assignment -> keys of the readers, both as (block address, block index, statement index)).
+
+        Temporaries are meant to live inside one block, but what comes out of the VM front end reads some of
+        them blocks later, so this does not go by order: every statement that reads the temporary counts as a
+        reader of every assignment to it.  That can only keep too much.
+        """
+
+        def tmps_read(node, out, depth=0):
+            if depth > 300:
+                raise RecursionError()
+            if isinstance(node, Tmp):
+                out.add(node.tmp_idx)
+                return
+            for attr in ("operands", "args", "ret_exprs"):
+                children = getattr(node, attr, None)
+                if isinstance(children, (list, tuple)):
+                    for child in children:
+                        if isinstance(child, (Expression, Statement)):
+                            tmps_read(child, out, depth + 1)
+            for attr in ("operand", "addr", "data", "src", "condition", "target", "true_target", "false_target",
+                         "ret_expr", "fp_ret_expr", "cond", "iftrue", "iffalse", "guard", "alt", "dirty_expr",
+                         "expr"):
+                child = getattr(node, attr, None)
+                if isinstance(child, (Expression, Statement)):
+                    tmps_read(child, out, depth + 1)
+            dst = getattr(node, "dst", None)
+            if isinstance(dst, Expression) and not isinstance(dst, Tmp):
+                tmps_read(dst, out, depth + 1)
+
+        readers: Dict[int, Set[Tuple]] = defaultdict(set)
+        assignments: Dict[int, List[Tuple]] = defaultdict(list)
+        unknown: Set[int] = set()
+        try:
+            for (addr, idx), block in blocks.items():
+                opaque = any(isinstance(stmt, DirtyStatement) for stmt in block.statements)
+                for i, stmt in enumerate(block.statements):
+                    if isinstance(stmt, DirtyStatement):
+                        continue
+                    read: Set[int] = set()
+                    tmps_read(stmt, read)
+                    for tmp_idx in read:
+                        readers[tmp_idx].add((addr, idx, i))
+                    if isinstance(stmt, Assignment) and isinstance(stmt.dst, Tmp):
+                        if opaque or stmt.tags.get("volatile", False) or self._statement_has_call_exprs(stmt):
+                            # nothing is known about what a dirty statement in the block reads
+                            unknown.add(stmt.dst.tmp_idx) if opaque else None
+                        else:
+                            assignments[stmt.dst.tmp_idx].append((addr, idx, i))
+        except RecursionError:
+            return {}
+        users: Dict[Tuple, Set[Tuple]] = {}
+        for tmp_idx, keys in assignments.items():
+            if tmp_idx in unknown:
+                continue
+            for key in keys:
+                users[key] = readers.get(tmp_idx, set())
+        return users
+
+    def _hammocks(self, blocks) -> Dict[Tuple[int, Optional[int], int], Tuple[Tuple, List[Tuple]]]:
+        """
+        The two-way branches whose arms do nothing but run into the same block again: the location of the
+        conditional jump -> (key of the block where the arms meet, keys of the blocks of the arms).  An arm is
+        a chain of blocks with one way in and one way out; it may be empty (``if (c) { ... }``).
+        """
+        graph = self.func_graph
+        key_of = {}
+        for old_block in graph.nodes():
+            block = self.blocks.get(old_block, old_block)
+            if isinstance(block, Block):
+                key_of[old_block] = (block.addr, block.idx)
+
+        def arm_from(node, head):
+            chain = []
+            seen = {head}
+            while node is not None and node not in seen:
+                if graph.in_degree(node) != 1:
+                    return chain, node  # where the arms meet
+                if graph.out_degree(node) != 1 or node not in key_of:
+                    return None, None
+                seen.add(node)
+                chain.append(node)
+                node = next(iter(graph.successors(node)))
+            return None, None
+
+        found = {}
+        for head in graph.nodes():
+            if head not in key_of:
+                continue
+            block = blocks.get(key_of[head])
+            if block is None or not block.statements or not isinstance(block.statements[-1], ConditionalJump):
+                continue
+            succs = list(graph.successors(head))
+            if len(succs) != 2 or head in succs:
+                continue
+            arm_a, merge_a = arm_from(succs[0], head)
+            arm_b, merge_b = arm_from(succs[1], head)
+            if arm_a is None or arm_b is None or merge_a is not merge_b or merge_a is head:
+                continue
+            if merge_a not in key_of or not (arm_a or arm_b) or set(arm_a) & set(arm_b):
+                continue
+            jump_key = key_of[head] + (len(block.statements) - 1,)
+            found[jump_key] = (key_of[merge_a], [key_of[n] for n in arm_a], [key_of[n] for n in arm_b])
+        return found
+
+    @staticmethod
+    def _registers_read(node, out, depth=0):
+        if depth > 300:
+            raise RecursionError()
+        if isinstance(node, Register):
+            out.append(node)
+            return
+        for attr in ("operands", "args", "ret_exprs"):
+            children = getattr(node, attr, None)
+            if isinstance(children, (list, tuple)):
+                for child in children:
+                    if isinstance(child, (Expression, Statement)):
+                        AILSimplifier._registers_read(child, out, depth + 1)
+        for attr in ("operand", "addr", "data", "src", "condition", "target", "true_target", "false_target",
+                     "ret_expr", "fp_ret_expr", "cond", "iftrue", "iffalse", "guard", "alt", "dirty_expr", "expr"):
+            child = getattr(node, attr, None)
+            if isinstance(child, (Expression, Statement)):
+                AILSimplifier._registers_read(child, out, depth + 1)
+        dst = getattr(node, "dst", None)
+        if isinstance(dst, Expression) and not isinstance(dst, Register):
+            AILSimplifier._registers_read(dst, out, depth + 1)
+
+    @staticmethod
+    def _with_copies_resolved(path: List[Statement], stmt: Statement) -> Statement:
+        """
+        `stmt`, which is executed after the statements of `path`, with every register it reads replaced by what
+        that register was last assigned on the path, where that is a constant, a stack address or a load from
+        the stack that nothing on the path can have changed since.  ``rax = r13`` after ``r13 = Load(sp-32)``
+        becomes ``rax = Load(sp-32)``: two arms of a branch can say the same thing in these two ways.
+        """
+        for _ in range(64):
+            regs: List[Register] = []
+            try:
+                AILSimplifier._registers_read(stmt, regs)
+            except RecursionError:
+                return stmt
+            for reg in regs:
+                value = None
+                stores: List[Store] = []
+                for earlier in reversed(path):
+                    if isinstance(earlier, Call) or isinstance(earlier, DirtyStatement):
+                        break
+                    if isinstance(earlier, Store):
+                        if not isinstance(earlier.addr, (Const, StackBaseOffset)) or not isinstance(earlier.size, int):
+                            break
+                        stores.append(earlier)
+                        continue
+                    if not isinstance(earlier, Assignment):
+                        continue
+                    if isinstance(earlier.src, Call):
+                        break
+                    dst = earlier.dst
+                    if isinstance(dst, Register) and dst.reg_offset < reg.reg_offset + reg.size \
+                            and reg.reg_offset < dst.reg_offset + dst.size:
+                        if dst.reg_offset == reg.reg_offset and dst.size == reg.size:
+                            value = earlier.src
+                        break
+                if value is None:
+                    continue
+                if isinstance(value, Load):
+                    if not isinstance(value.addr, StackBaseOffset) or not isinstance(value.size, int):
+                        continue
+                    lo, hi = value.addr.offset, value.addr.offset + value.size
+                    if any(isinstance(st.addr, StackBaseOffset) and st.addr.offset < hi and lo < st.addr.offset + st.size
+                           for st in stores):
+                        continue
+                elif not isinstance(value, (Const, StackBaseOffset)):
+                    continue
+                try:
+                    replaced, new_stmt = stmt.replace(reg, value)
+                except Exception:  # pylint:disable=broad-except
+                    continue
+                if replaced and new_stmt is not None:
+                    stmt = new_stmt
+                    break
+            else:
+                return stmt
+        return stmt
+
+    def _arms_keep_the_same(self, head: Block, arm_a: List[Block], arm_b: List[Block], kept) -> bool:
+        """
+        Whether the two arms of a branch do the same once the statements nobody needs are gone: the statements
+        that stay (`kept` says which) are pairwise alike, registers that only carry a value from further up
+        looked through.
+        """
+        lists = []
+        for arm in (arm_a, arm_b):
+            path = list(head.statements[:-1])
+            staying = []
+            for block in arm:
+                for i, stmt in enumerate(block.statements):
+                    if isinstance(stmt, (Label, Jump)):
+                        continue
+                    if kept((block.addr, block.idx, i)):
+                        staying.append(self._with_copies_resolved(path, stmt))
+                    path.append(stmt)
+            lists.append(staying)
+        if len(lists[0]) != len(lists[1]):
+            return False
+        try:
+            return all(x.likes(y) for x, y in zip(*lists))
+        except Exception:  # pylint:disable=broad-except
+            return False
+
+    def _dead_definition_cycles(self, rd, may_go_when_unused):
         """
         Assignments and stores that are used, but only to compute one another.
 
@@ -1763,6 +2070,23 @@ class AILSimplifier(Analysis):
 
         Only statements the loop above could remove are considered (the same test decides), and only assignments
         and stores without a call in them.
+
+        A jump is not always something that cannot be removed.  Themida's handlers branch on the junk they
+        compute, and all the two arms do is compute more of it before they meet again:
+
+            if (g - 71 > 166) { junk -= a; } else { h = b; junk -= c; }
+
+        (samples/smt_no_solve_themida: thirteen of these around a three-line loop body.)  Such a branch is
+        needed only if one of its arms holds something that is; if neither does, it goes together with what
+        only its condition used.  Only branches whose arms run straight into the same block again are looked
+        at, so no loop and no exit is ever decided here.
+
+        The same holds when both arms keep something but keep the same: ``rax = r13`` in one and
+        ``rax = Load(sp-32)`` in the other, after ``r13 = Load(sp-32)`` further up, is one statement the front
+        end's tracing has put on both sides of a junk branch.  Then one arm stays.
+
+        :return:    block key -> indices of the dead statements, and the dead branches as (key of the head
+                    block, key of the block the head goes to from now on, keys of the blocks that go).
         """
         blocks = {}
         for old_block in self.func_graph.nodes():
@@ -1795,41 +2119,91 @@ class AILSimplifier(Analysis):
             if (not isinstance(stmt, (Assignment, Store)) or isinstance(stmt, DirtyStatement)
                     or stmt.tags.get("volatile", False) or self._statement_has_call_exprs(stmt)):
                 continue
+            if self._is_pointer_store(stmt) and not all(self._is_static_definition(def_) for def_ in defs):
+                continue
             candidates[key] = defs
-        if not candidates:
-            return {}
 
-        # the use locations as reaching definitions has them: context, instruction address and block ids are part
-        # of what makes two CodeLocations equal
-        use_locations = defaultdict(set)
-        needed = set()
-        any_use = False
+        # reaching definitions do not follow temporaries here; without these, every ``t5 = g + 1`` would be a
+        # statement that has to stay and would keep what it reads
+        tmp_users = self._tmp_users(blocks) if getattr(self.project, "ail_remove_dead_tmp_rings", True) else {}
+        for key in tmp_users:
+            if key not in has_to_stay:
+                candidates.setdefault(key, [])
+
+        # the branches that could go, and what would keep each of them
+        hammocks = {}
+        if getattr(self.project, "ail_remove_dead_hammocks", True):
+            hammocks = self._hammocks(blocks)
+        live_jumps = set()
+        for jump_key, (_, arm_a, arm_b) in list(hammocks.items()):
+            head = blocks[jump_key[:2]]
+            if self._statement_has_call_exprs(head.statements[-1]):
+                del hammocks[jump_key]
+                continue
+            for arm_key in arm_a + arm_b:
+                for i, stmt in enumerate(blocks[arm_key].statements):
+                    if not isinstance(stmt, (Label, Jump)) and arm_key + (i,) not in candidates:
+                        # a call, a store that has to stay, something unknown: this branch decides something
+                        live_jumps.add(jump_key)
+        if not candidates:
+            return {}, []
+
+        # statement -> the candidates whose values it reads
+        sources = defaultdict(set)
         for key, defs in candidates.items():
             for def_ in defs:
                 for use in rd.all_uses.get_uses(def_):
-                    any_use = True
-                    use_key = stmt_key(use)
-                    if use_key in candidates:
-                        use_locations[use_key].add(use)
-                    else:
-                        needed.add(key)
-        if not any_use:
-            return {}
+                    sources[stmt_key(use)].add(key)
+            for user in tmp_users.get(key, ()):
+                sources[user].add(key)
+        if not sources and not hammocks:
+            return {}, []
 
-        pending = list(needed)
-        while pending:
-            key = pending.pop()
-            for use in use_locations.get(key, ()):
-                for def_ in rd.all_uses.get_uses_by_location(use):
-                    source = stmt_key(def_.codeloc)
-                    if source in candidates and source not in needed:
-                        needed.add(source)
-                        pending.append(source)
+        needed = set()
+        pending = []
+
+        def need_what_it_reads(user):
+            for key in sources.get(user, ()):
+                if key not in needed:
+                    needed.add(key)
+                    pending.append(key)
+
+        for user in list(sources):
+            if user not in candidates and (user not in hammocks or user in live_jumps):
+                need_what_it_reads(user)
+        while True:
+            while pending:
+                need_what_it_reads(pending.pop())
+            # a branch whose arms differ in what is needed of them is needed, and so is what its condition reads
+            for jump_key, (_, arm_a, arm_b) in hammocks.items():
+                if jump_key in live_jumps:
+                    continue
+                if not self._arms_keep_the_same(blocks[jump_key[:2]], [blocks[k] for k in arm_a],
+                                                [blocks[k] for k in arm_b], needed.__contains__):
+                    live_jumps.add(jump_key)
+                    need_what_it_reads(jump_key)
+            if not pending:
+                break
 
         dead = defaultdict(set)
         for addr, block_idx, index in candidates.keys() - needed:
             dead[addr, block_idx].add(index)
-        return dead
+        # of a dead branch one arm stays (the one with fewer blocks, to have a rule): whatever is needed of it
+        # is in the other one too
+        dead_hammocks = []
+        for jump_key, (merge, arm_a, arm_b) in hammocks.items():
+            if jump_key in live_jumps:
+                continue
+            stays, goes = (arm_a, arm_b) if (len(arm_a), arm_a) <= (len(arm_b), arm_b) else (arm_b, arm_a)
+            if any(key in needed for arm_key in stays + goes for key in
+                   (arm_key + (i,) for i in range(len(blocks[arm_key].statements)))):
+                if not stays:
+                    stays, goes = goes, stays
+                dead_hammocks.append((jump_key[:2], stays[0], goes))
+            else:
+                dead_hammocks.append((jump_key[:2], merge, stays + goes))
+        self._ring_state = (blocks, candidates, sources, needed, hammocks, live_jumps)  # for debugging
+        return dead, dead_hammocks
 
     @staticmethod
     def _end_of_highest_escaped_object(blocks, leaving) -> Optional[int]:

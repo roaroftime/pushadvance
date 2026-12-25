@@ -19,6 +19,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | loop_ultra_vmp | VMProtect "ultra" | 111 lines, `while (true)` + opaque `break` | 16 lines, `for (v6 = 0; v6 < 5; v6 += 1) { v5 += 1; }` |
 | newstar_backdoor_vmp (real malware, 32-bit) | VMProtect | 46 lines, ~900-char condition, `sockaddr` and `STARTUPINFO` initialisation missing | `sa` and `si` fields assigned as in the source (`v12 = 2; v13 = htons(1234); … v2 = 68; v5 = 257; …`), `if (!strcmp(…))` |
 | smt_no_solve_vmp | VMProtect | 133 lines; the hash loop is ~60 statements of NOR gates and flag words, its test reads an uninitialised slot | 26 lines, `for (; v4; v4 /= 10) { v5 = v3 * 32 + v3; v3 = v5 + v4 % 10; v3 ^= v3 >> 3; }` |
+| smt_no_solve_themida | Themida | 40 lines; the loop test and the final comparison are flag-helper expressions, the hash goes through a global | 25 lines, `for (; v2; v2 /= 10) { v0 = v1 * 32; v0 += v1; v0 += v2 % 10; v1 = v0; v0 >>= 3; v0 = v1 ^ v0; v1 = v0; }`, `if (v1 != 226292709949525)` |
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 25 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … } return 0;` |
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
@@ -87,8 +88,8 @@ a VEX flag-helper call):
 
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
-| blaster_vmp | 223 | 79 | 19 | 0 |
-| cairuh_vmp | 421 | 203 | 28 | 4 |
+| blaster_vmp | 223 | 88 | 19 | 0 |
+| cairuh_vmp | 421 | 199 | 28 | 4 |
 | hunatcha_themida | 38 | 32 | 2 | 0 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
@@ -108,6 +109,7 @@ a VEX flag-helper call):
 | newstar_infect_vmp | 82 | 25 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
 | simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
+| smt_no_solve_themida | 40 | 25 | 2 | 0 |
 | smt_no_solve_ultra_vmp | 144 | 21 | 4 | 0 |
 | smt_no_solve_vmp | 133 | 21 | 4 | 0 |
 | uoftctf_2025-highlyoptimized | 166 | 164 | 0 | 0 |
@@ -166,7 +168,8 @@ the symbolizer (see "The symbolizer remembered far more per node than it
 reads"): it runs through in five and a half hours with a peak of 5.1 GB, and
 its 32 lines are the routine as it was written, loop, condition and strings.
 `newstar_infect_themida` takes 85 minutes and 3.0 GB, `newstar_backdoor_themida`
-two hours and ten minutes and 4.8 GB.
+two hours and ten minutes and 4.8 GB, `smt_no_solve_themida` three hours and
+twenty-five minutes and 3.9 GB.
 The three CTF
 virtual machines in the table are not VMProtect or Themida at all — they are
 hand-written interpreters, and what is decompiled is the bytecode program they
@@ -997,6 +1000,61 @@ call is given; each of the rules above, removed in turn, is caught.
   `newstar_infect_themida` the ring was most of the 171 lines, and it was held by
   one thread: the junk in `eax` reached the `return` (see `stack_cookie.py`
   above). With both, the sample is 26 lines.
+
+  `smt_no_solve_themida` needed two more things of the same pass; its first
+  complete run printed 317 lines around a three-line loop body.
+
+  *Temporaries.* Function-level reaching definitions do not follow `t5 = …`
+  assignments, so each of them was "a statement that has to stay" and kept
+  whatever it read. They are candidates now; since what leaves the VM front
+  end reads some temporaries blocks after they were assigned, every statement
+  that reads a temporary counts as a reader of every assignment to it.
+
+  *Branches.* Themida's handlers branch on the junk they compute, and the
+  two arms compute more of it before they meet again:
+  `if (g - 71 > 166) { junk -= a; } else { h = b; junk -= c; }`, thirteen
+  times in that loop. A jump is something that cannot be removed, so the
+  junk its condition reads was needed, and so was the ring behind it. A
+  branch whose arms run straight into the same block again is now needed only
+  if its arms differ in what is needed of them: if neither arm keeps anything,
+  the head jumps to where they meet; if both keep the same statements, one arm
+  stays. "The same" looks through a register that only carries a value from
+  further up — the trace had put the program's `rax = [sp-32]` on both sides
+  of one junk branch, once directly and once as `rax = r13` after
+  `r13 = [sp-32]`. No loop and no exit is ever decided this way.
+
+  With these the simplifier also converges sooner: `smt_no_solve_ultra_vmp`
+  is down to 125 statements after five rounds instead of 1,096.
+* **A store through a pointer was deleted when nothing was seen to read it**
+  (`analyses/decompiler/ail_simplifier.py`). `timeout.tv_sec = 0;
+  timeout.tv_usec = 0; FD_SET(s, &writefds); select(0, NULL, &writefds, NULL,
+  &timeout)` in `blaster_vmp`: the VM keeps the address of the struct in one
+  of its slots and writes the fields through it, and hands `select` the
+  address from another slot. Reaching definitions know where such a store
+  lands but not that a callee reads it, and the rule that protects what lies
+  behind an address given to a call cannot apply while the argument is still
+  "the contents of a VM slot". So the fields were stores without a use, and
+  went; one survived by accident, because a temporary nobody read counted as
+  its reader. A store whose address is read from somewhere is now left alone
+  until the address has been propagated into it — unless it resolved to static
+  memory, which the sample has declared its own. The sample shows both
+  `timeval` fields, the two stores of `FD_SET` and `sizeof_peer = 16` now.
+* **A value read back from a slot that its own store had overwritten in part**
+  (`analyses/propagator/stack_load_staleness.py`).
+  `STORE(sp-82) = Load(sp-88)`, eight bytes each: VMProtect's VM stack moves
+  in steps of two, so the store changes the top two bytes of the slot it
+  read. The propagator went on to replace `Load(sp-82)` further down by
+  `Load(sp-88)`. The staleness guard looked at the stores between the
+  statement that read the slot and the use, not at that statement itself.
+* **One C expression for all reads of a register**
+  (`analyses/decompiler/structured_codegen/c.py`). The code generator caches
+  the C node it made for an expression, and looked it up by equality. Two
+  reads of `eax` are equal — same register, same width — whichever variable
+  they are linked to, so every one of them was printed as the variable of the
+  first: `v32 = K32EnumProcessModules(…); if ((unsigned int)v30)` in
+  `netsky1_vmp`, three conditions on three calls' results all testing the
+  first call. It only showed once the narrowing pass could turn
+  `Conv(64->32, rax)` into `eax` there. The cache goes by the object now.
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual
