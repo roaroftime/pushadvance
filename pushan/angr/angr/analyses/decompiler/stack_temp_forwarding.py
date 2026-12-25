@@ -696,12 +696,12 @@ def _one_round(graph) -> int:
     return changed
 
 
-def lowest_escaped_stack_offset(blocks, leaving_only: bool = False) -> Optional[int]:
+def lowest_escaped_stack_offset(blocks, leaving_only: bool = False, static_stores_leave: bool = True) -> Optional[int]:
     """
     The lowest stack offset whose address is used as a value somewhere in the given blocks, or None if no stack
     address is.  See `escaped_stack_offsets`.
     """
-    offsets = escaped_stack_offsets(blocks, leaving_only=leaving_only)
+    offsets = escaped_stack_offsets(blocks, leaving_only=leaving_only, static_stores_leave=static_stores_leave)
     return min(offsets) if offsets else None
 
 
@@ -718,7 +718,7 @@ def _is_flag_word(expr) -> bool:
     return False
 
 
-def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
+def escaped_stack_offsets(blocks, leaving_only: bool = False, static_stores_leave: bool = True) -> Set[int]:
     """
     The stack offsets whose addresses are used as values somewhere in the given blocks.
 
@@ -729,6 +729,10 @@ def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
                          through a pointer or at a static address, returned values.  A VM also parks stack
                          addresses in its own context (saved stack pointers, mostly); with this flag those do not
                          count, and neither does address arithmetic.
+    :param static_stores_leave: Whether data stored at a static address leaves the function.  It does not when
+                         the function's stores to static addresses are its own business -- the decompiler's
+                         ``allow_global_dead_ass_elim``, which a sample sets when the VM keeps its context
+                         there (Themida does, and saves the stack pointer in it at every turn).
 
     Unlike the rest of this module the scan never gives up: what it cannot look into it skips, which makes the
     result a lower bound on what escapes, for callers that only want to be more careful than they were.
@@ -782,7 +786,8 @@ def escaped_stack_offsets(blocks, leaving_only: bool = False) -> Set[int]:
                 to_stack = isinstance(stmt.addr, Expr.StackBaseOffset)
                 if not to_stack:
                     value(stmt.addr, False)
-                value(stmt.data, not to_stack)
+                stays = to_stack or (not static_stores_leave and isinstance(stmt.addr, Expr.Const))
+                value(stmt.data, not stays)
             elif isinstance(stmt, Stmt.Assignment):
                 value(stmt.src, False)
             elif isinstance(stmt, Stmt.Call):

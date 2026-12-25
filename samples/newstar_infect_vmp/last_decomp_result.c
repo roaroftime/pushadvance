@@ -1,27 +1,25 @@
 int VM_1()
 {
     unsigned int *v0;  // [bp-0x390]
-    unsigned int v1;  // [bp-0x384]
-    char v3;  // [bp-0x35c]
-    char v4;  // [bp-0x330]
-    char v5;  // [bp-0x10c]
-    unsigned int *v7;  // eax
-    unsigned int v9;  // eax
+    char v2;  // [bp-0x35c]
+    char v3;  // [bp-0x330]
+    char v4;  // [bp-0x10c]
+    unsigned int *v6;  // eax
+    unsigned int v8;  // eax
 
-    GetModuleFileNameW(NULL, &v5, 0x100);
-    v7 = FindFirstFileW(L"*.exe", &v3);
-    v0 = v7;
-    if (v7 == -1)
+    GetModuleFileNameW(NULL, &v4, 0x100);
+    v6 = FindFirstFileW(L"*.exe", &v2);
+    v0 = v6;
+    if (v6 == -1)
         return 1;
-    SetFileAttributesW(&v4, 128);
+    SetFileAttributesW(&v3, 128);
     while (true)
     {
-        CopyFileW(&v5, &v4, 0);
-        v9 = FindNextFileW(v0, &v3);
-        v1 = v9;
-        if (!v9)
+        CopyFileW(&v4, &v3, 0);
+        v8 = FindNextFileW(v0, &v2);
+        if (!v8)
             break;
-        SetFileAttributesW(&v4, 128);
+        SetFileAttributesW(&v3, 128);
     }
-    return v1;
+    return v8;
 }

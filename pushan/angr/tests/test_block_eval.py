@@ -573,6 +573,32 @@ def test_block_pass_inserts_snapshot():
     assert snap_pass.optimize(Block(0x1000, 0, statements=stmts)) is None               # no jump at the end
 
 
+def test_register_read_back_whole_after_its_low_byte_was_written():
+    """
+    samples/cairuh_vmp, ``kaza[strlen(kaza) - 1] == '/'``.  The VM keeps the 16-bit slot in dx, adds to dl and
+    stores dx: the read of dx has to see the new low byte under the old (zero) high byte.
+    """
+    x = Load(None, binop("Add", StackBaseOffset(None, 64, -297), reg(8, 64)), 1, "Iend_LE")
+    dx, dl = reg(16, 16), reg(16, 8)
+    stmts = [
+        store(-384, conv(x, 16), size=2),
+        store(-386, conv(slot(-384, 1), 16), size=2),
+        Assignment(None, dx, conv(bnot(binop("And", slot(-386, 1), slot(-384, 1), bits=8)), 16)),
+        Assignment(None, dl, binop("Add", dl, c(0x2f, 8), bits=8)),
+        store(-382, dx, size=2),
+        store(-384, conv(slot(-382, 1), 16), size=2),
+    ]
+    cond = binop("CmpEQ", bnot(binop("And", slot(-384, 1), slot(-382, 1), bits=8)), c(0, 8), bits=1)
+    blk = Block(0x1000, 0, statements=stmts + [cjump(cond)])
+    ev = BlockEvaluator(blk, len(stmts), little_endian_registers=True)
+    bit = ev.evaluate_bool(cond)
+    assert bit is not None and bit[0], bit
+    (kind, a, b, width, *_), = [ev.atoms[i] for i in bit[0]]
+    assert kind == be.K_EQ and width == 8 and isinstance(b, Const) and b.value == 0x2f and a.likes(x), (kind, a, b)
+    # without the byte order of the registers nothing is claimed
+    assert BlockEvaluator(blk, len(stmts)).evaluate_bool(cond) is None
+
+
 def test_part_of_a_register_assigned_in_the_block():
     # ax = zext(byte); a later read of al is that byte (x86: al is byte 0 of ax, ah byte 1)
     x = slot(-8, 1)
@@ -591,12 +617,22 @@ def test_part_of_a_register_assigned_in_the_block():
         assert be._const_of(ev.evaluate(reg(off, bits))) == want, (off, bits)
         ev = BlockEvaluator(blk, 1)   # byte order of the registers not known: nothing is assumed
         assert be._const_of(ev.evaluate(reg(off, bits))) is None
-    # once part of the register has been written again, the old whole value says nothing about the rest
+    # once part of the register has been written again, the rest of it is what it was
     stmts = [Assignment(None, reg(16, 32), c(0x11223344, 32)), Assignment(None, reg(16, 8), slot(-8, 1))]
     blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
-    ev = BlockEvaluator(blk, 2, little_endian_registers=True)
-    assert be._const_of(ev.evaluate(reg(17, 8))) is None
-    assert be._const_of(ev.evaluate(reg(16, 32))) is None
+
+    def value(off, bits, le=True, skip=0):
+        # (an evaluator remembers what it evaluated by object, so every read gets a fresh one)
+        return be._const_of(BlockEvaluator(blk, 2, little_endian_registers=le).evaluate(reg(off, bits))[skip:])
+
+    assert value(17, 8) == 0x33 and value(18, 16) == 0x1122
+    assert value(16, 32) is None and value(16, 16) is None
+    assert value(16, 32, skip=8) == 0x112233          # all but the byte written again
+    assert value(17, 8, le=False) is None             # byte order not known: the second write leaves nothing
+    # a write in the middle leaves both ends
+    stmts = [Assignment(None, reg(16, 32), c(0x11223344, 32)), Assignment(None, reg(17, 8), c(0xAB, 8))]
+    blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
+    assert value(16, 32) == 0x1122AB44 and value(16, 8) == 0x44 and value(17, 16) == 0x22AB
     # a read that sticks out of the assigned register is not answered from it
     stmts = [Assignment(None, reg(16, 16), c(0x3344, 16))]
     blk = Block(0x1000, 0, statements=stmts + [cjump(c(1, 1))])
@@ -891,7 +927,7 @@ class Gen:
 
     SLOTS = [(-8, 4), (-16, 4), (-24, 8), (-32, 8), (-40, 8), (-44, 4), (-46, 8), (-56, 8), (-60, 4), (-72, 8),
              (-70, 8), (-80, 8), (-88, 8), (-90, 4), (-96, 8)]
-    REGS = [(16, 64), (24, 64), (24, 32), (28, 32), (32, 64), (40, 64)]
+    REGS = [(16, 64), (24, 64), (24, 32), (28, 32), (32, 64), (40, 64), (24, 8), (25, 8), (24, 16), (26, 16)]
 
     def __init__(self, rnd):
         self.rnd = rnd

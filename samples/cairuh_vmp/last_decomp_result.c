@@ -3,19 +3,17 @@ extern char g_4f32a8;  // "r"
 extern char g_4f32b0;  // "f"
 extern char g_4f32b8;  // "t"
 extern char g_4f392c;
-extern char g_52a171;
-extern char g_567bf5;
 
 void VM_1()
 {
     int <0x4e6f6e653531383136323130[is_2]|Stack bp0, 1 B>;  // [bp+0x0]
-    int tmp_538;  // tmp #538
+    int tmp_29;  // tmp #29
     int tmp_14;  // tmp #14
-    int tmp_1083;  // tmp #1083
-    int tmp_247;  // tmp #247
+    int tmp_1087;  // tmp #1087
+    int tmp_111;  // tmp #111
     unsigned int v0;  // [bp-0x1a8]
-    int tmp_805;  // tmp #805
-    int tmp_888;  // tmp #888
+    int tmp_830;  // tmp #830
+    int tmp_897;  // tmp #897
     unsigned int v1;  // [bp-0x1a4]
     unsigned int v2;  // [bp-0x1a0]
     char *v3;  // [bp-0x198], Other Possible Types: unsigned int
@@ -23,10 +21,9 @@ void VM_1()
     unsigned int v5;  // [bp-0x18c], Other Possible Types: char *
     unsigned int v6;  // [bp-0x188]
     unsigned int v7;  // [bp-0x186]
-    unsigned int v8;  // [bp-0x184], Other Possible Types: unsigned short, char *
+    unsigned int v8;  // [bp-0x184], Other Possible Types: char *, unsigned short
     unsigned short v9;  // [bp-0x182]
     unsigned short v10;  // [bp-0x180]
-    unsigned short v11;  // [bp-0x17e]
     char *v12;  // [bp-0x174]
     char v13;  // [bp-0x170]
     unsigned int v14;  // [bp-0x16c]
@@ -56,15 +53,15 @@ void VM_1()
     unsigned int v38;  // eax
     char *v39;  // eax
     unsigned short v40;  // dx
-    char *v42;  // eax
-    unsigned int v43;  // id
-    unsigned int v44;  // ac
-    char *v45;  // eax
-    unsigned int v46;  // d
-    char *v47;  // eax
+    char *v41;  // eax
+    unsigned int v42;  // ac
+    char *v43;  // eax
+    unsigned int v44;  // d
+    unsigned int v45;  // id
+    char *v46;  // eax
+    unsigned int v47;  // eax
     unsigned int v48;  // eax
     unsigned int v49;  // eax
-    unsigned int v50;  // eax
 
     v20 = &<0x4e6f6e653531383136323130[is_2]|Stack bp0, 1 B>;
     v19 = 3141592654 ^ &v20;
@@ -84,43 +81,44 @@ void VM_1()
         if (!v38)
         {
             RegCloseKey(*((int *)&v13));
-            if (~(11 CONCAT 106 | ~(v17)))
+            if (v17)
             {
                 v39 = strlen(&v17);
-                *((char *)&v10) = 126 CONCAT 74 | ~(*((char *)(&v16 + v39)));
-                v40 = (char)v10;
-                v11 = (char)v10;
-                tmp_538 = ~((char)v11 & (char)v11);
-                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, t538, 0x0<32>, 0x0<32>) | 514 | 0x200000) | 2069 & ([D] x86g_calculate_eflags_all(0x1<32>, Conv(8->32, dl<1>), 0x2f<32>, 0x0<32>) | 514 | 0x200000);
-                if ((!(char)tmp_538 ? (int *)((char *)&g_52a171 + __ROL__(__ROL__(-238615046, 3) - 238383958, 1)) : (int *)((char *)&g_52a171 + __ROL__(__ROL__(29813779, 3) - 238383958, 1))) != 5667829)
+                v10 = *((char *)(&v16 + v39));
+                v9 = (char)v10;
+                v40 = ~((char)v9 & (char)v10);
+                tmp_29 = (char)v40;
+                *((char *)&v40) = (char)v40 + 47;
+                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, Conv(8->32, (BitwiseNeg Conv(16->8, dx<2>))), 0x0<32>, 0x0<32>) | 514 | 0x200000) | 2069 & ([D] x86g_calculate_eflags_all(0x1<32>, t29, 0x2f<32>, 0x0<32>) | 514 | 0x200000);
+                if (*((char *)(&v16 + v39)) == 47)
                 {
-                    v42 = strlen(&v17);
-                    *((char *)(&v16 + v42)) = 92;
+                    v41 = strlen(&v17);
+                    *((char *)(&v16 + v41)) = 92;
                     v4 = [D] x86g_calculate_eflags_all(0x0<32>, cc_dep1<4>, 0x0<32>, 0x0<32>) | 514 | 0x200000;
                 }
                 v3 = v4;
-                v46 = (v3 >> 10 == 1 ? -1 : 1);
-                v43 = v3 >> 21 & 1;
-                v44 = v3 >> 18 & 1;
-                v45 = strlen(&v17);
-                tmp_14 = v45;
-                tmp_1083 = *((char *)(&v16 + v45));
-                v8 = ~(*((char *)(&v16 + v45)));
-                v9 = (char)v8;
-                tmp_247 = [D] x86g_calculate_eflags_all(0x1<32>, Conv(8->32, Load(addr=stack_base-388, size=1, endness=Iend_LE)), 0x5c<32>, 0x0<32>) | 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
+                v44 = (v3 >> 10 == 1 ? -1 : 1);
+                v45 = v3 >> 21 & 1;
+                v42 = v3 >> 18 & 1;
+                v43 = strlen(&v17);
+                tmp_14 = v43;
+                tmp_1087 = *((char *)(&v16 + v43));
+                *((unsigned short *)&v43) = ~(*((char *)(&v16 + v43)));
+                tmp_111 = (char)v43;
+                *((char *)&v43) = (char)v43 + 92;
+                v9 = (unsigned short)v43;
                 v8 = (char)v9;
-                *((unsigned short *)&v45) = (char)v8;
-                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, Conv(8->32, (BitwiseNeg (al<1> | Load(addr=stack_base-386, size=1, endness=Iend_LE)))), 0x0<32>, 0x0<32>) | 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000) | 2069 & tmp_247;
+                v4 = -2070 & ([D] x86g_calculate_eflags_all(0xd<32>, Conv(8->32, (BitwiseNeg (Load(addr=stack_base-388, size=1, endness=Iend_LE) | Load(addr=stack_base-386, size=1, endness=Iend_LE)))), 0x0<32>, 0x0<32>) | 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000) | 2069 & ([D] x86g_calculate_eflags_all(0x1<32>, t111, 0x5c<32>, 0x0<32>) | 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000);
                 v3 = tmp_14;
-                if (tmp_1083)
+                if (tmp_1087 != 92)
                 {
                     v2 = v4;
-                    v46 = (v2 >> 10 == 1 ? -1 : 1);
-                    v43 = v2 >> 21 & 1;
-                    v44 = v2 >> 18 & 1;
-                    v47 = strcat(&v17, "\\");
-                    v4 = [D] x86g_calculate_eflags_all(0x0<32>, cc_dep1<4>, 0x0<32>, 0x0<32>) | 514 | v46 & 0x400 | (v2 >> 21 & 1) * 0x200000 & 0x200000 | (v2 >> 18 & 1) * 0x40000 & 0x40000;
-                    v3 = v47;
+                    v44 = (v2 >> 10 == 1 ? -1 : 1);
+                    v45 = v2 >> 21 & 1;
+                    v42 = v2 >> 18 & 1;
+                    v46 = strcat(&v17, "\\");
+                    v4 = [D] x86g_calculate_eflags_all(0x0<32>, cc_dep1<4>, 0x0<32>, 0x0<32>) | 514 | v44 & 0x400 | (v2 >> 21 & 1) * 0x200000 & 0x200000 | (v2 >> 18 & 1) * 0x40000 & 0x40000;
+                    v3 = v46;
                 }
                 v25 = 0xf0000;
                 v28 = &v20;
@@ -133,26 +131,26 @@ void VM_1()
                 v34 = strcat;
                 v27 = "QyQve0";
                 v26 = 138783;
-                v20 = 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
-                v22 = 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
+                v20 = 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000;
+                v22 = 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000;
                 v29 = rand;
-                v20 = 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
-                v32 = 514 | v46 & 0x400 | v43 * 0x200000 & 0x200000 | v44 * 0x40000 & 0x40000;
-                v48 = rand();
-                v5 = v48 & 2147483655;
-                if ((v48 & 2147483655) < 0)
+                v20 = 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000;
+                v32 = 514 | v44 & 0x400 | v45 * 0x200000 & 0x200000 | v42 * 0x40000 & 0x40000;
+                v47 = rand();
+                v5 = v47 & 2147483655;
+                if ((v47 & 2147483655) < 0)
                 {
                     v8 = (v5 - 1 | ~(7)) + 1;
                     v5 = v8;
                 }
                 v7 = v5;
                 v8 = (&g_4f392c)[v7];
-                v49 = strlen(&v17);
-                strcpy(&(&v17)[v49], v8);
+                v48 = strlen(&v17);
+                strcpy(&(&v17)[v48], v8);
                 strcat(&v17, ".");
-                v50 = rand();
-                v0 = (~(v50 >> 31) + 1 CONCAT v50) /m 6 >> 32;
-                if (!(int)((~(v50 >> 31) + 1 CONCAT v50) /m 6 >> 32))
+                v49 = rand();
+                v0 = (~(v49 >> 31) + 1 CONCAT v49) /m 6 >> 32;
+                if (!(int)((~(v49 >> 31) + 1 CONCAT v49) /m 6 >> 32))
                 {
 LABEL_353235303537353534373839303630:
                     strcat(&v17, "ex");
@@ -162,10 +160,10 @@ LABEL_353235303537353534373839303630:
                 {
                     v8 = ~(v0) + 1;
                     v6 = v8;
-                    tmp_805 = v8;
+                    tmp_830 = v8;
                     v8 = ~(v6 & v8);
                     v0 = v8;
-                    if (!~(v6 & tmp_805))
+                    if (!~(v6 & tmp_830))
                         goto LABEL_353235303537353534373839303630;
                     v8 = ~(~(v0) + 1);
                     v1 = v8;
@@ -173,10 +171,10 @@ LABEL_353235303537353534373839303630:
                     {
                         v8 = ~(v1) + 1;
                         v6 = v8;
-                        tmp_888 = v8;
+                        tmp_897 = v8;
                         v8 = ~(v6 & v8);
                         v1 = v8;
-                        if (~(v6 & tmp_888))
+                        if (~(v6 & tmp_897))
                         {
                             if (v1 != 1)
                             {

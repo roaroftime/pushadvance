@@ -582,8 +582,12 @@ class BlockEvaluator:
                 bits, sym = _fit(bits, dst.bits), None
             if isinstance(dst, Register):
                 lo, hi = dst.reg_offset, dst.reg_offset + max(dst.bits // 8, 1)
+                rest = []
                 for key in [k for k in self._regs if k[0] < hi and lo < k[1]]:
-                    del self._regs[key]
+                    old = self._regs.pop(key)
+                    if self._le_regs:
+                        rest += self._rest_of_register(key, old, lo, hi)
+                self._regs.update(rest)
                 self._regs[(lo, hi)] = (bits, sym)
                 self._reg_log.append((i, lo, hi))
             else:
@@ -735,6 +739,8 @@ class BlockEvaluator:
                 return v
             if self._le_regs:
                 part = self._part_of_assigned_register(expr, lo, hi)
+                if part is None:
+                    part = self._register_from_pieces(expr, lo, hi)
                 if part is not None:
                     return part
             for idx, wlo, whi in reversed(self._reg_log):
@@ -854,6 +860,13 @@ class BlockEvaluator:
                 if x is not None and y is not None and not x[0] and not y[0] and x != y:
                     return ZERO if op == "CmpEQ" else ONE
             # a comparison against zero of a word with few unknowns
+            for x, zero in ((a_sym, b_sym), (b_sym, a_sym)):
+                # p - q == 0  is  p == q
+                if x is not None and zero is not None and isinstance(zero.expr, Const) and zero.expr.value == 0:
+                    parts = self._split_sub(x)
+                    if parts is not None:
+                        a_sym, b_sym = parts
+                        break
             eq = self._atom(K_EQ, a_sym, b_sym, width)
             return eq if op == "CmpEQ" else b_not(eq)
         lt = self._atom(K_SLT if signed else K_ULT, a_sym, b_sym, width)
@@ -968,6 +981,55 @@ class BlockEvaluator:
         first = (lo - wlo) * 8
         self.used_block_defs = True
         return bits[first:first + expr.bits], (self._s_trunc(sym, expr.bits, expr) if first == 0 else None)
+
+    def _rest_of_register(self, key, value, lo: int, hi: int) -> list:
+        """
+        What stays of an assigned register when bytes [lo, hi) of it are assigned anew: ``dh`` after
+        ``dx = ...; dl = ...``.  Entries, to be put back.
+        """
+        (wlo, whi), (bits, sym) = key, value
+        if len(bits) != (whi - wlo) * 8:
+            return []
+        rest = []
+        if wlo < lo:
+            n = (lo - wlo) * 8
+            rest.append(((wlo, lo), (bits[:n], self._s_trunc(sym, n, None))))
+        if hi < whi:
+            rest.append(((hi, whi), (bits[(hi - wlo) * 8:], None)))
+        return rest
+
+    def _register_from_pieces(self, expr, lo: int, hi: int) -> Optional[tuple]:
+        """
+        The value of a register read that is made of several assigned pieces, or None: ``dx`` after
+        ``dx = zext(b); dl = dl + 47``, which is how a VM handler adds to the low byte of a 16-bit slot it holds
+        in a register.  The entries are disjoint and current, so the one that holds a byte is all a read of
+        that byte can see.  As an expression the value is known when the lowest piece is, and everything above
+        it is zero.
+        """
+        bits: List[Bit] = []
+        low = None
+        for byte in range(lo, hi):
+            for (wlo, whi), (piece, piece_sym) in self._regs.items():
+                if wlo <= byte < whi:
+                    break
+            else:
+                return None
+            if len(piece) != (whi - wlo) * 8:
+                return None
+            bits += piece[(byte - wlo) * 8:(byte - wlo + 1) * 8]
+            if byte == lo and wlo == lo and whi < hi:
+                low = piece, piece_sym
+        if len(bits) != expr.bits:
+            return None
+        self.used_block_defs = True
+        sym = None
+        if low is not None:
+            low_bits, low_sym = low
+            if (low_sym is not None and getattr(low_sym.expr, "bits", None) == len(low_bits)
+                    and all(b == ZERO for b in bits[len(low_bits):])):
+                sym = self._mk(Convert(None, len(low_bits), expr.bits, False, low_sym.expr, **expr.tags),
+                               low_sym.leaves, low_sym.size + 1)
+        return bits, sym
 
     def _leaf(self, node: Expression, key: tuple, orig: Expression) -> Sym:
         """A symbolic value that is one read of a register, temporary or stack slot."""

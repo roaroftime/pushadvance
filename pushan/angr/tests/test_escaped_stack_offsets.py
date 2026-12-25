@@ -130,6 +130,22 @@ def test_flag_words_are_not_addresses():
     assert lowest(blk(Store(None, c(0x404000), seg, 8, "Iend_LE")), leaving_only=True) == -0x50
 
 
+def test_static_stores_when_the_globals_are_the_functions_own():
+    """
+    samples/newstar_infect_themida: Themida keeps its context at static addresses and saves the stack pointer in
+    it at every turn.  Where the function's stores to static addresses are its own business (the decompiler's
+    ``allow_global_dead_ass_elim``), an address stored at one has not left the function.
+    """
+    ptr = Register(None, None, 24, 64)
+    b = blk(Store(None, c(0x5851ac), sb(-0x394), 8, "Iend_LE"),         # parked in the VM context
+            Store(None, ptr, sb(-0x50), 8, "Iend_LE"),                  # stored through a pointer
+            call(sb(-0x100)))
+    assert escaped_stack_offsets(b, leaving_only=True) == {-0x394, -0x100, -0x50}
+    assert escaped_stack_offsets(b, leaving_only=True, static_stores_leave=False) == {-0x100, -0x50}
+    assert lowest(b, leaving_only=True, static_stores_leave=False) == -0x100
+    assert lowest(b, static_stores_leave=False) == -0x394, "every value use counts for the cautious callers"
+
+
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

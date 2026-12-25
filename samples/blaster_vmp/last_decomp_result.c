@@ -6,7 +6,6 @@ void VM_1()
     void* v3;  // [bp-0x1c4], Other Possible Types: unsigned int
     void* v4;  // [bp-0x1c0]
     void* v5;  // [bp-0x1bc]
-    unsigned int *v7;  // [bp-0x1b0]
     unsigned int *v9;  // [bp-0x1a8]
     char v10;  // [bp-0x194]
     void* v11;  // [bp-0x190]
@@ -38,10 +37,9 @@ void VM_1()
         v23 = v4;
         v24 = socket(2, 1, 0);
         *((unsigned int **)(0x4 * v23 + &v20)) = v24;
-        v7 = v24;
         if (v24 == -1)
             return;
-        ioctlsocket(v7, 2147772030, &v13);
+        ioctlsocket(v24, 2147772030, &v13);
         v4 = v23 + 1;
     } while (v23 + 1 < 20);
     v5 = 0;
@@ -54,9 +52,8 @@ void VM_1()
         if (v26 == -1)
             return;
         v19 = v3;
-        v7 = *((int *)(-88 + 0x4 * v5 + &v21));
         v27 = v5;
-        connect(v7, &v17, 16);
+        connect(*((int *)(-88 + 0x4 * v5 + &v21)), &v17, 16);
         v5 = v27 + 1;
     } while (v27 + 1 < 20);
     Sleep(1800);

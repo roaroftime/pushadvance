@@ -85,8 +85,8 @@ a VEX flag-helper call):
 
 | sample | lines upstream | lines now | flag-helper lines upstream | flag-helper lines now |
 | --- | ---: | ---: | ---: | ---: |
-| blaster_vmp | 223 | 82 | 19 | 0 |
-| cairuh_vmp | 421 | 205 | 28 | 5 |
+| blaster_vmp | 223 | 79 | 19 | 0 |
+| cairuh_vmp | 421 | 203 | 28 | 4 |
 | hunatcha_themida | 38 | 32 | 2 | 0 |
 | hunatcha_vmp | 104 | 32 | 3 | 0 |
 | just_if_dolphin_themida | 16 | 11 | 1 | 0 |
@@ -101,7 +101,7 @@ a VEX flag-helper call):
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
 | newstar_infect_ultra_vmp | 81 | 27 | 7 | 0 |
-| newstar_infect_vmp | 82 | 27 | 7 | 0 |
+| newstar_infect_vmp | 82 | 25 | 7 | 0 |
 | sample_vm_x-mas-ctf | 87 | 70 | 0 | 0 |
 | simple_vm_RCTF2018 | 112 | 114 | 0 | 0 |
 | smt_no_solve_ultra_vmp | 144 | 21 | 4 | 0 |
@@ -112,12 +112,33 @@ a VEX flag-helper call):
 twelve assignments that initialise the `sockaddr` and `STARTUPINFO`
 structures, which upstream's output had dropped. Two of the flag-helper lines
 that remain are one store each in `just_if_vmp` and `just_if_ultra_vmp` (see
-the frontier list). `cairuh_vmp` needs 4 GB and an hour; its five are the
+the frontier list). `cairuh_vmp` needs 3.3 GB and an hour; its four are the
 flags the VM saves and restores around the native calls it leaves the VM
 for (`rand`, `strcat`), stored into the context it rebuilds on the way back
-in, and that context is not recognised as dead yet. Two of its three byte
-comparisons are recovered; the third only becomes decidable after the last
-round of block simplification has run (see the frontier list).
+in, and that context is not recognised as dead yet. Its byte comparisons
+read as in the source,
+
+```c
+            if (v17)
+            {
+                v39 = strlen(&v17);
+                ...
+                if (*((char *)(&v16 + v39)) == 47)
+                {
+                    v41 = strlen(&v17);
+                    *((char *)(&v16 + v41)) = 92;
+                }
+                ...
+                if (tmp_1087 != 92)
+                {
+                    ...
+                    v46 = strcat(&v17, "\\");
+```
+
+for `if (kaza[0] == 0) return; if (kaza[strlen(kaza)-1] == '/')
+kaza[strlen(kaza)-1] = '\\'; if (kaza[strlen(kaza)-1] != '\\') strcat(kaza,
+"\\");`. Until the reaching-definitions fix below they compared with the
+wrong constant or not at all.
 
 `netsky1_vmp` (a process killer: enumerate processes, compare the module name,
 terminate) is the first of the larger samples; all eight of its branch
@@ -742,7 +763,17 @@ label goes when nothing jumps to it any more.
   `hunatcha_themida` under protection, and the output was 267 lines of flag
   words assigned to two slots nobody reads. A flag word or the outcome of a
   comparison says something about its operands but is none of them; with
-  that, the same run gives 32 lines.
+  that, the same run gives 32 lines. Themida also saves the stack pointer
+  itself there, at every turn, and the first run of `newstar_infect_themida`
+  printed 1,792 lines for it. Whether a static address is the program's or
+  the VM's cannot be told from the address (these dumps are loaded as one
+  blob), but the sample says so: with `allow_global_dead_ass_elim` the
+  function's stores to static addresses are its own business — they are
+  deleted when nothing in the function reads them — and then a stack address
+  stored at one has not left either. (171 lines with that; what is left of
+  that sample is not this rule's.) The same rule lets two copies through a VM
+  slot go in `blaster_vmp` (`v7 = v24; ioctlsocket(v7, …)` is
+  `ioctlsocket(v24, …)`) and one in `newstar_infect_vmp`.
 * **Adjacent conversions were folded even when they are a mask**
   (`peephole_optimizations/remove_cascading_conversions.py`). Every
   `Conv(b->c, Conv(a->b, x))` became `x` (if `a == c`) or `Conv(a->c, x)`.
@@ -861,6 +892,27 @@ label goes when nothing jumps to it any more.
   table now. Every block was also lifted and disassembled a second time to
   look for instructions the script wants patched out, which 52 of the 54
   scripts do not ask for; that is skipped when the list is empty.
+* **A wide read of a register wiped out a narrower write**
+  (`analyses/reaching_definitions/engine_vex.py`). `movzx cx, byte ptr [edi]`
+  writes cx; a junk `test ecx, 0x16ba758c` then reads ecx, of which only
+  half has a definition in the block. The engine gave the *whole* register
+  an external definition at that point, which replaced the one of cx, so the
+  `not cl` that follows used the external definition and `PUT(cx)` was left
+  without a use. The VM front end's dead-assignment elimination trusts the
+  uses and removed it. In `cairuh_vmp` that is the operand of the handler
+  that negates `kaza[strlen(kaza) - 1]` on the way to comparing it with
+  `'/'`: the handler went on to negate what the previous handler had left in
+  ecx, and the output compared the byte with a constant that has nothing to
+  do with the program (`126 CONCAT 74 | ~x`). Only the bytes nobody has
+  written get the external definition now (the AIL engine already did it
+  that way). Found by recording the VEX of that one handler after every
+  pass of a full run; `tests/test_rda_vex_registers.py` has the three
+  instructions. `loop_vmp`, `just_if_vmp` and `loop_themida` come out
+  unchanged. With the right values the comparison has a shape the condition
+  recovery had not met — the VM holds the 16-bit slot in dx, adds to dl and
+  stores dx — so the block evaluator now reads a register back from the
+  pieces that were assigned (the differential fuzzer writes bytes and words
+  of registers too, since).
 * **Loops with several exits lost their `break`s**
   (`analyses/decompiler/jump_targets.py`). The blocks of a devirtualised
   function get synthetic addresses (one native handler runs for many virtual
@@ -941,15 +993,6 @@ without, on `loop_ultra_vmp`).
 * The structurer's sensitivity to successor order is worked around by fixing
   the order, not fixed: one orientation of a plain diamond still yields a
   `goto`.
-* `cairuh_vmp`: `if (kaza[strlen(kaza)-1] == '/')` is still printed as a
-  comparison of a selected handler address with a constant. Its operands are
-  overwritten before the jump, the condition with saved operands is 33 nodes
-  at the last point the pass sees it, and the short form (`(c ? K1 : K2) !=
-  K`) only appears after the final function-level simplification, when no
-  block pass runs any more. The recovered byte comparisons of this sample
-  also test against zero where the source compares with `'/'` and `'\\'`:
-  the unrecovered form (`~(a | a) ? K1 : K2`) says the same, so the constant
-  is lost before decompilation starts; where has not been traced.
 * The upstream sources still contain about eighty live `ipdb.set_trace()`
   breakpoints on "unexpected" paths; headless, each of them aborts the run.
 * The larger samples (`huffman`, `curl`, the Themida builds of the

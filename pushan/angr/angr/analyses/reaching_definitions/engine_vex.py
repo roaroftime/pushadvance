@@ -449,12 +449,14 @@ class SimEngineRDVEX(
         try:
             values: MultiValues = self.state.registers.load(reg_offset, size=size)
         except SimMemoryMissingError:
-            top = self.state.top(size * self.arch.byte_width)
-            # annotate it
-            top = self.state.annotate_with_def(top, Definition(reg_atom, self._external_codeloc()))
-            values = MultiValues(top)
-            # write it to registers
-            self.state.kill_and_add_definition(reg_atom, values, override_codeloc=self._external_codeloc())
+            values = self._load_partly_defined_register(reg_offset, size)
+            if values is None:
+                top = self.state.top(size * self.arch.byte_width)
+                # annotate it
+                top = self.state.annotate_with_def(top, Definition(reg_atom, self._external_codeloc()))
+                values = MultiValues(top)
+                # write it to registers
+                self.state.kill_and_add_definition(reg_atom, values, override_codeloc=self._external_codeloc())
 
         current_defs: Optional[Iterable[Definition]] = None
         for vs in values.values():
@@ -475,6 +477,37 @@ class SimEngineRDVEX(
         self.state.add_register_use_by_defs(current_defs)
 
         return values
+
+    def _load_partly_defined_register(self, reg_offset: int, size: int) -> Optional[MultiValues]:
+        """
+        A read that is wider than what has been written so far: ``PUT(cx) = t2`` and then ``GET:I32(ecx)``.
+        Only the bytes nobody has written get an external definition.  Covering the whole read with one, as was
+        done, replaced the definition of cx: a later ``GET:I8(cl)`` then used the external definition, the PUT was
+        left without a use, and a dead assignment elimination that trusts the uses removed it.
+
+        :return: The value of the register, or None if none of it or all of it is defined (or it still cannot be
+                 read), for the caller to handle as before.
+        """
+        missing = []  # [offset, size] of each run of bytes without a definition
+        for offset in range(reg_offset, reg_offset + size):
+            try:
+                self.state.registers.load(offset, size=1)
+            except SimMemoryMissingError:
+                if missing and missing[-1][0] + missing[-1][1] == offset:
+                    missing[-1][1] += 1
+                else:
+                    missing.append([offset, 1])
+        if not missing or missing[0][1] == size:
+            return None
+        for offset, run in missing:
+            atom = Register(offset, run, self.arch)
+            top = self.state.top(run * self.arch.byte_width)
+            top = self.state.annotate_with_def(top, Definition(atom, self._external_codeloc()))
+            self.state.kill_and_add_definition(atom, MultiValues(top), override_codeloc=self._external_codeloc())
+        try:
+            return self.state.registers.load(reg_offset, size=size)
+        except SimMemoryMissingError:
+            return None
 
     # e.g. t27 = LDle:I64(t9), t9 might include multiple values
     # caution: Is also called from StoreG

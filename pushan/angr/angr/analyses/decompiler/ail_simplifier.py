@@ -1621,19 +1621,17 @@ class AILSimplifier(Analysis):
         from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
 
         escape_blocks = [self.blocks.get(old_block, old_block) for old_block in self.func_graph.nodes()]
-        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True)
+        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True,
+                                        static_stores_leave=not self.allow_global_dead_ass_elim)
         lowest_escape = min(leaving) if leaving else None
         highest_escape = self._end_of_highest_escaped_object(escape_blocks, leaving)
         sign_bit = 1 << (self.project.arch.bits - 1)
 
-        def_: Definition
-        for def_ in rd.all_definitions:
-            if def_.dummy:
-                continue
+        def may_go_when_unused(def_: Definition) -> bool:
             # we do not remove references to global memory regions no matter what
             if isinstance(def_.atom, atoms.MemoryLocation) and isinstance(def_.atom.addr, int):
                 if not self.allow_global_dead_ass_elim:
-                    continue
+                    return False
             if (
                 lowest_escape is not None
                 and isinstance(def_.atom, atoms.MemoryLocation)
@@ -1644,15 +1642,23 @@ class AILSimplifier(Analysis):
                 if offset & sign_bit:
                     offset -= 1 << self.project.arch.bits
                 if lowest_escape <= offset < highest_escape:
-                    continue
+                    return False
             if isinstance(def_.atom, atoms.MemoryLocation):
                 if not self._remove_dead_memdefs:
                     # we always remove definitions for stack arguments
                     if stackarg_offsets is not None and isinstance(def_.atom.addr, atoms.SpOffset):
                         if (def_.atom.addr.offset & mask) not in stackarg_offsets:
-                            continue
+                            return False
                     else:
-                        continue
+                        return False
+            return True
+
+        def_: Definition
+        for def_ in rd.all_definitions:
+            if def_.dummy:
+                continue
+            if not may_go_when_unused(def_):
+                continue
 
             uses = rd.all_uses.get_uses(def_)
 
@@ -1661,6 +1667,10 @@ class AILSimplifier(Analysis):
                     stmts_to_remove_per_block[(def_.codeloc.block_addr, def_.codeloc.block_idx)].add(
                         def_.codeloc.stmt_idx
                     )
+
+        if getattr(self.project, "ail_remove_dead_definition_cycles", True):
+            for block_key, indices in self._dead_definition_cycles(rd, may_go_when_unused).items():
+                stmts_to_remove_per_block[block_key].update(indices)
 
         for codeloc in self._calls_to_remove | self._assignments_to_remove:
             # this call can be removed. make sure it exists in stmts_to_remove_per_block
@@ -1735,6 +1745,91 @@ class AILSimplifier(Analysis):
             self.blocks[old_block] = new_block
 
         return simplified
+
+    def _dead_definition_cycles(self, rd, may_go_when_unused) -> Dict[Tuple[int, Optional[int]], Set[int]]:
+        """
+        Assignments and stores that are used, but only to compute one another.
+
+        The loop above removes a definition without uses, and the next round removes what only that one used, so
+        a chain of dead values goes link by link.  A ring never does: Themida keeps a running value in its context
+        and folds something into it after every handler,
+
+            g = g + junk0;  eax = g + junk1;  g = eax ^ junk2;  ...
+
+        and every one of these has a use -- the next one.  (samples/newstar_infect_themida: 171 lines, most of
+        them this.)  So: a statement is needed if something that cannot be removed uses what it defines -- a call,
+        a jump, a return, a store that has to stay -- or if a needed statement does.  What is left over is dead,
+        rings included.
+
+        Only statements the loop above could remove are considered (the same test decides), and only assignments
+        and stores without a call in them.
+        """
+        blocks = {}
+        for old_block in self.func_graph.nodes():
+            block = self.blocks.get(old_block, old_block)
+            if isinstance(block, Block):
+                blocks[block.addr, block.idx] = block
+
+        def stmt_key(loc):
+            return loc.block_addr, loc.block_idx, loc.stmt_idx
+
+        defs_at = defaultdict(list)
+        has_to_stay = set()
+        for def_ in rd.all_definitions:
+            if def_.dummy or isinstance(def_.codeloc, ExternalCodeLocation) or def_.codeloc.stmt_idx is None:
+                continue
+            key = stmt_key(def_.codeloc)
+            if may_go_when_unused(def_):
+                defs_at[key].append(def_)
+            else:
+                has_to_stay.add(key)
+
+        candidates = {}
+        for key, defs in defs_at.items():
+            if key in has_to_stay:
+                continue
+            block = blocks.get(key[:2])
+            if block is None or not 0 <= key[2] < len(block.statements):
+                continue
+            stmt = block.statements[key[2]]
+            if (not isinstance(stmt, (Assignment, Store)) or isinstance(stmt, DirtyStatement)
+                    or stmt.tags.get("volatile", False) or self._statement_has_call_exprs(stmt)):
+                continue
+            candidates[key] = defs
+        if not candidates:
+            return {}
+
+        # the use locations as reaching definitions has them: context, instruction address and block ids are part
+        # of what makes two CodeLocations equal
+        use_locations = defaultdict(set)
+        needed = set()
+        any_use = False
+        for key, defs in candidates.items():
+            for def_ in defs:
+                for use in rd.all_uses.get_uses(def_):
+                    any_use = True
+                    use_key = stmt_key(use)
+                    if use_key in candidates:
+                        use_locations[use_key].add(use)
+                    else:
+                        needed.add(key)
+        if not any_use:
+            return {}
+
+        pending = list(needed)
+        while pending:
+            key = pending.pop()
+            for use in use_locations.get(key, ()):
+                for def_ in rd.all_uses.get_uses_by_location(use):
+                    source = stmt_key(def_.codeloc)
+                    if source in candidates and source not in needed:
+                        needed.add(source)
+                        pending.append(source)
+
+        dead = defaultdict(set)
+        for addr, block_idx, index in candidates.keys() - needed:
+            dead[addr, block_idx].add(index)
+        return dead
 
     @staticmethod
     def _end_of_highest_escaped_object(blocks, leaving) -> Optional[int]:
@@ -1828,7 +1923,8 @@ class AILSimplifier(Analysis):
         from .stack_temp_forwarding import escaped_stack_offsets  # pylint:disable=import-outside-toplevel
 
         escape_blocks = [self.blocks.get(old_block, old_block) for old_block in self.func_graph]
-        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True)
+        leaving = escaped_stack_offsets(escape_blocks, leaving_only=True,
+                                        static_stores_leave=not self.allow_global_dead_ass_elim)
         if leaving:
             # what lies between two addresses that are handed to someone else may be read through the lower one
             lowest_leaving = min(leaving)
