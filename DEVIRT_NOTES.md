@@ -22,6 +22,7 @@ handler-address comparison. This fork recovers the source-level condition.
 | newstar_infect_vmp (real malware, 32-bit) | VMProtect | 82 lines, two ~600-char conditions, flag words re-assembled around every call | 25 lines, `if (v12 == -1) { …; return 1; }`, `while (true) { CopyFileW(…); v14 = FindNextFileW(v0, &v7); if (!v14) break; … } return 0;` |
 | newstar_infect_ultra_vmp (real malware, 32-bit) | VMProtect "ultra" | 81 lines, as above | the same 25 lines as the non-ultra build |
 | hunatcha_vmp (real malware, 32-bit) | VMProtect | 104 lines, `while (true)` + two opaque conditions | 36 lines, `for (v1 = 0; table[v1]; v1 += 1) { …; if (v7) {…} }` |
+| newstar_backdoor_themida (real malware, 32-bit) | Themida | 72 lines, the password test is a flag-helper expression, strings are bare addresses | 62 lines, `v12 = strcmp(…, "123"); if (!v12) { send(…, "Hai there! =)", 13, …); … CreateProcessA(…, "cmd", …); } else { send(…, "Invalid Password", 16, …); closesocket(…); }`; the locals are still reached through the VM's context (see the frontier list) |
 | newstar_infect_themida (real malware, 32-bit) | Themida | 35 lines, both conditions flag-helper expressions, `v8 = security_check_cookie(…); return v8;` | 26 lines, `if (v4 == -1) return 1;`, `while (true) { CopyFileW(…); v5 = FindNextFileW(g, &v0); if (!v5) break; … } return 0;` |
 | hunatcha_themida (real malware, 32-bit) | Themida | 38 lines, loop test and `if` are flag-helper expressions, strings are bare addresses | 32 lines, `for (v2 = 0; table[v2]; v2 += 1) { …; if (v6) {…} }`, `strcat(&v1, "\\updater.exe")` |
 
@@ -99,6 +100,7 @@ a VEX flag-helper call):
 | loop_ultra_vmp | 111 | 14 | 4 | 0 |
 | loop_vmp | 108 | 14 | 4 | 0 |
 | netsky1_vmp | 222 | 97 | 8 | 0 |
+| newstar_backdoor_themida | 72 | 62 | 1 | 0 |
 | newstar_backdoor_ultra_vmp | 48 | 65 | 1 | 0 |
 | newstar_backdoor_vmp | 46 | 63 | 1 | 0 |
 | newstar_infect_themida | 35 | 26 | 2 | 0 |
@@ -163,7 +165,8 @@ and its output is the same program as the non-ultra build's.
 the symbolizer (see "The symbolizer remembered far more per node than it
 reads"): it runs through in five and a half hours with a peak of 5.1 GB, and
 its 32 lines are the routine as it was written, loop, condition and strings.
-`newstar_infect_themida` takes 85 minutes and 3.0 GB.
+`newstar_infect_themida` takes 85 minutes and 3.0 GB, `newstar_backdoor_themida`
+two hours and ten minutes and 4.8 GB.
 The three CTF
 virtual machines in the table are not VMProtect or Themida at all — they are
 hand-written interpreters, and what is decompiled is the bytecode program they
@@ -1041,6 +1044,17 @@ without, on `loop_ultra_vmp`).
   but takes five and a half hours, three of them in the symbolizer's last
   run.) `hunatcha_ultra_vmp` needs time instead: three hours were not
   enough for its symbolizer.
+* `newstar_backdoor_themida` has its conditions and strings, but the frame is
+  not a frame yet: `sa.sin_family = AF_INET` is printed as
+  `*((short *)(*((int *)(8 + g_eb8e85)) - 224)) = 2;` and the `STARTUPINFO`
+  fields as `*((int *)(g_eb8ea1 - 696)) = 68;`. `g_eb8e85` and `g_eb8ea1` are
+  slots of Themida's context: the first holds the address of the registers the
+  VM pushed on entry (offset 8 is the saved `ebp`), the second is the VM
+  register that carries `ebp`. The stores that fill them on the way into the
+  VM are gone from the first stretch of the function when the decompiler gets
+  it, while the loads are still there, so nothing ties `g_eb8ea1 - 224` to the
+  stack. The result of `htons` is not assigned for the same reason. This is
+  in the front end, before the decompiler, and has not been traced.
 * Copies of a value through a callee-saved register and a scratch slot that
   cross blocks (`v23 = v22; … v1 = v23;` in `newstar_backdoor_vmp`) are only
   removed when they close a cycle.
